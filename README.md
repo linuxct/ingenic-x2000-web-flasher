@@ -6,7 +6,7 @@ Embed a WebUSB installer in your firmware project's website. The supported board
 
 ## Flash local files
 
-Choose a trusted image for each partition you want to replace. Leave the others empty. **Flash via USB** opens the device chooser. Selecting the Disc starts the job. No images are uploaded.
+Choose a trusted image for each partition you want to replace. Leave the others empty. For a backup, check **Back up selected partitions** and choose a folder. **Flash via USB** opens the device chooser. Selecting the Disc starts the job. No images are uploaded.
 
 ```js
 import {createFlasher, imageFromFile} from './index.mjs';

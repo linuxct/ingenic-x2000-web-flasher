@@ -14,7 +14,8 @@ const partitions = {
 };
 const field = id => document.getElementById(id);
 const status = field('status'), selection = field('selection'), flash = field('flash');
-const current = field('current'), folder = field('folder'), remove = field('remove');
+const current = field('current'), backup = field('backup');
+const folder = field('folder'), remove = field('remove');
 const progress = field('progress'), checksums = field('checksums');
 const selected = new Map();
 const supported = isSupported();
@@ -26,6 +27,8 @@ function update() {
     field('report').textContent = '';
     status.classList.remove('error');
     field('identity').hidden = !selected.has('mac');
+    field('backup-options').hidden = !backup.checked;
+    if (!backup.checked) backupDirectory = undefined;
     field('destination').textContent = backupDirectory?.name ?? 'None';
     remove.hidden = !backupDirectory;
     const note = field('backup-note');
@@ -60,7 +63,7 @@ function update() {
         try {
             job = createFlasher({images});
             status.textContent = `Replace: ${job.targets.map(key => partitions[key][0]).join(', ')}. ` +
-                (backupDirectory ? 'Back up first.' : 'No backup.');
+                (!backup.checked ? 'No backup.' : backupDirectory ? 'Back up first.' : 'Choose a backup folder.');
             flash.disabled = false;
         } catch (error) {
             status.textContent = error.message;
@@ -123,6 +126,7 @@ for (const [key, [name, format]] of Object.entries(partitions)) {
 }
 
 current.oninput = update;
+backup.onchange = update;
 folder.disabled = typeof window.showDirectoryPicker !== 'function';
 folder.onclick = async () => {
     try {
@@ -132,7 +136,7 @@ folder.onclick = async () => {
         if (error.name !== 'AbortError') {
             status.classList.add('error');
             status.textContent = `Could not select the folder: ${error.message}\\n` +
-                (backupDirectory ? `Backup folder: ${backupDirectory.name}` : 'No backup selected.');
+                (backupDirectory ? `Backup folder: ${backupDirectory.name}` : 'Choose a backup folder or uncheck backups.');
         }
     }
 };
@@ -140,6 +144,11 @@ remove.onclick = () => { backupDirectory = undefined; update(); folder.focus(); 
 
 flash.onclick = async () => {
     if (flash.disabled || !job) return;
+    if (backup.checked && !backupDirectory) {
+        alert('Choose a backup folder or uncheck “Back up selected partitions” before flashing.');
+        (folder.disabled ? backup : folder).focus();
+        return;
+    }
     selection.disabled = flash.disabled = true;
     status.textContent = 'Select the X2000 USB device.';
     try {

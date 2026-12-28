@@ -20,19 +20,33 @@
       <input id="current" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" pattern="[0-9a-fA-F]{64}" required>
       <small>Use only this player’s own backup. The current hash must match before any write.</small>
     </div>
-    <div class="row">
-      <span>Backup <small>(optional)</small></span>
-      <div><button id="folder" type="button">Choose folder…</button> <span id="destination">None</span></div>
-      <button id="remove" type="button" aria-label="Remove backup folder" hidden>Clear</button>
+    <label class="backup-toggle">
+      <input id="backup" type="checkbox" aria-controls="backup-options">
+      Back up selected partitions
+    </label>
+    <div id="backup-options" hidden>
+      <div class="row">
+        <span>Backup folder</span>
+        <div><button id="folder" type="button">Choose folder…</button> <span id="destination">None</span></div>
+        <button id="remove" type="button" aria-label="Remove backup folder" hidden>Clear</button>
+      </div>
+      <small id="backup-note" hidden></small>
     </div>
-    <small id="backup-note" hidden></small>
   </fieldset>
   <p id="warnings"></p>
   <details id="checksums" hidden><summary>Image SHA-256</summary><dl></dl></details>
   <details>
     <summary>How to connect the Disc</summary>
-    <p>Charge and power off the Disc. Hold <b>VOL−</b>, connect a USB data cable, then release <b>VOL−</b>. In Mask ROM the screen stays blank. Connect only one Disc.</p>
-    <p>On Windows, use <a href="https://zadig.akeo.ie/" target="_blank" rel="noopener">Zadig</a> to install WinUSB for <b>A108:EAEF</b> only.</p>
+    <p><strong>Enter Mask ROM</strong></p>
+    <ol>
+      <li>Power off your Snowsky Disc.</li>
+      <li>Hold <strong>VOL−</strong> and plug in a USB data cable.</li>
+      <li>Release <strong>VOL−</strong>. The screen stays blank.</li>
+    </ol>
+    <p><strong>Disc not listed?</strong></p>
+    <p>If Chrome says “No compatible devices found” but the Disc is powered on (notice the screen's backlight), unplug the Disc and press and hold the <strong>Power</strong> button until you see the backlight turn off for 1 second. At that moment, quickly start holding <strong>VOL−</strong>, then connect back the USB cable and stop holding the <strong>Power</strong> button. Once the Disc is in Mask ROM, you can stop pressing <strong>VOL−</strong>.</p>
+    <p>You will know the Disc is in Mask ROM if the backlight is on but there's nothing shown on the screen (dark picture). Connect only one Disc.</p>
+    <p>On Windows, use <a href="https://zadig.akeo.ie/" target="_blank" rel="noopener">Zadig</a> to install WinUSB for the Mask ROM device <strong>A108:EAEF</strong> only.</p>
   </details>
   <p id="notice">Choosing the USB device starts flashing. Keep it connected until verification and reboot finish.</p>
   <button id="flash" type="button" disabled>Flash via USB</button>
