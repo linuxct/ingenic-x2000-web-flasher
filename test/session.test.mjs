@@ -2,6 +2,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {createHash} from 'node:crypto';
+import {readFileSync} from 'node:fs';
+import {STOCK, CUSTOM} from '../src/disc.mjs';
+import {patchSpl} from '../src/selector.mjs';
 import {crc32, validateImage} from '../src/image.mjs';
 import {Session, positions} from '../src/session.mjs';
 import {BASE, ENTRY, READBACK, READ_RESCUE, SCAN_RESCUE, WRITE_RESCUE, REBOOT_RESCUE} from '../src/usb.mjs';
@@ -151,6 +154,97 @@ function setup(targets, extra = {}) {
     const session = new Session(device, kit, () => {}, text => reports.push(text));
     return {session, device, kit, reports, stock, custom};
 }
+
+function recoverySetup(save, selector) {
+    const targets = ['recovery', 'recoveryKernel'];
+    if (selector) targets.push('spl');
+    const {device, kit} = setup(targets);
+    const original = new Uint8Array(BLOCK + 13).fill(22);
+    const originalKernel = kernel(23);
+    device.bad.add(64);
+    device.blocks.set(65, original.slice(0, BLOCK));
+    device.blocks.set(66, image(22));
+    device.blocks.set(0, originalKernel);
+    kit.request.stock = {recovery: {size: original.length, sha256: hex(original)},
+        recoveryKernel: {size: originalKernel.length, sha256: hex(originalKernel)}};
+    if (selector) {
+        const boot = readFileSync(process.env.SPL_STOCK);
+        kit.stock = STOCK;
+        kit.custom = CUSTOM;
+        kit.request.selector = selector;
+        kit.request.files.spl.sha256 = CUSTOM;
+        delete kit.images.spl;
+        device.blocks.set(BOOT, Uint8Array.from(boot.subarray(0, BLOCK)));
+    }
+    const session = new Session(device, kit, () => {}, () => {}, save);
+    return {device, kit, session, original, originalKernel};
+}
+
+test('Recovery alone preserves recognized stock streams before writing, without touching the bootloader', async () => {
+    let saved;
+    const {device, session, original} = recoverySetup(async parts => {
+        assert.deepEqual(device.writes, []);
+        saved = parts;
+    });
+    device.blocks.get(0)[127] ^= 1;
+    device.setFlag(3);
+    await session.run();
+    assert.deepEqual(saved, {recovery: {bytes: original, sha256: hex(original)}});
+    assert.deepEqual(device.writes, [65, 0]);
+    assert.deepEqual(device.blocks.get(66), image(22));
+    assert.equal(device.flag, 3);
+    assert.equal(device.reboots, 1);
+});
+
+test('a failed local backup stops before either Recovery erase', async () => {
+    const {device, session} = recoverySetup(async () => { throw new Error('No storage'); });
+    await assert.rejects(session.run(), /No storage/);
+    assert.deepEqual(device.writes, []);
+    assert.equal(device.reboots, 0);
+});
+
+const hardwareInputs = {skip: !(process.env.SPL_SELECTOR && process.env.SPL_STOCK)};
+test('host patches the actual verified SPL read and backs it up; second run skips all three images', hardwareInputs, async () => {
+    const selector = readFileSync(process.env.SPL_SELECTOR);
+    let backup;
+    const {device, session, kit, originalKernel} = recoverySetup(async parts => {
+        assert.deepEqual(device.writes, []);
+        backup = parts;
+    }, selector);
+    await session.run();
+    assert.equal(hex(backup.spl.bytes), STOCK);
+    assert.deepEqual(backup.recoveryKernel.bytes, originalKernel);
+    assert.deepEqual(device.writes, [65, 0, BOOT]);
+    const flashed = backup.spl.bytes.slice();
+    flashed.set(device.blocks.get(BOOT));
+    assert.equal(hex(flashed), CUSTOM);
+    delete kit.images.spl;
+    device.reboots = 0;
+    device.reads = [];
+    const second = new Session(device, kit, () => {}, () => {}, () => assert.fail('No stock files remain'));
+    assert.equal((await second.run()).writtenBlocks, 0);
+    assert.deepEqual(device.writes, [65, 0, BOOT]);
+});
+
+test('corrupted patch or stock bytes cannot authorize any write', hardwareInputs, async () => {
+    const selector = readFileSync(process.env.SPL_SELECTOR);
+    const stock = new Uint8Array(readFileSync(process.env.SPL_STOCK));
+    stock[0x100] ^= 1;
+    assert.throws(() => patchSpl(stock, selector), /factory/);
+    selector[37] ^= 1;
+    const {device, session} = recoverySetup(() => assert.fail('No backup expected'), selector);
+    await assert.rejects(session.run(), /custom SPL/);
+    assert.deepEqual(device.writes, []);
+});
+
+test('a bad independent Recovery readback forbids a custom SPL write or reboot', hardwareInputs, async () => {
+    const {device, session} = recoverySetup(parts => assert.equal(parts.spl.sha256, STOCK),
+        readFileSync(process.env.SPL_SELECTOR));
+    device.onRead = index => {if (index === 0 && device.writes.includes(0)) device.blocks.get(0)[7] ^= 1;};
+    await assert.rejects(session.run(), /independent/);
+    assert.deepEqual(device.writes, [65, 0]);
+    assert.equal(device.reboots, 0);
+});
 
 const full = ['recovery', 'recoveryKernel', 'mainos', 'mainKernel', 'spl'];
 for (const includeMainOS of [false, true]) test(`SDCR scoped factory rescue: MainOS=${includeMainOS}`, async () => {

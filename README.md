@@ -77,6 +77,8 @@ The last command generates a standalone website in a new directory. Pass multipl
 
 `npm run build -- --factory verified-profiles.json` builds a **stock-only** module for rescue distributors. Supply an array with all five `{size, sha256}` descriptors per release (`spl`, `mainKernel`, `mainos`, `recoveryKernel`, `recovery`) from a verified OTA pipeline. Use `createStockRescue({images, includeMainOS: false})` or `true`. This build has no generic installation mode. Without MainOS, its kernel is identity evidence only. See [SDCR's publisher](https://github.com/linuxct/snowsky-disc-custom-recovery/blob/main/web_rescue.py).
 
+`npm run build -- --recovery verified-profiles.json` builds a **Recovery-only** installer. Each array entry pins `recovery` and `recoveryKernel` by `{size, sha256}`, the same two identities under `stock` for backups, and the reviewed 204-byte `selector` in base64. Only the Recovery writers and the custom SPL writer are included. `createRecoveryInstall({images, includeSPL})` accepts only that pair. The browser derives the optional custom SPL from the verified factory image read over USB. `flash({onBackup})` awaits durable storage of recognized originals before the first erase; reject the callback to abort. It receives `{recovery, recoveryKernel, spl}` entries as `{bytes, sha256}`, omitting non-stock and unselected files.
+
 ## Safety limits
 
 - Supports the [20 reviewed NAND profiles](device/nand_profiles.h) shared by the factory SPL and kernel. Unknown chips and `e5b2` are refused. No configuration can supply alternate drivers, override the layout or disable readback.

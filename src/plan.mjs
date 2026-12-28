@@ -76,6 +76,25 @@ export function plan(options, profiles) {
         downloadBytes: Object.values(files).reduce((sum, f) => sum + (f.file ? 0 : f.size), 0)};
 }
 
+// The entire pair must match one published release. The optional SPL is
+// derived from the verified device read, never accepted as a download here.
+export function recoveryPlan(options, profiles) {
+    fields(options, ['images', 'includeSPL'], 'Recovery plan');
+    const {images, includeSPL} = options;
+    const keys = ['recovery', 'recoveryKernel'];
+    fields(images, keys, 'Recovery image');
+    const request = plan({images});
+    const profile = profiles.find(row => keys.every(key =>
+        request.files[key]?.sha256 === row[key].sha256 && request.files[key].size === row[key].size));
+    if (!profile || typeof includeSPL !== 'boolean') throw new Error('Missing or mixed Recovery profile');
+    request.stock = profile.stock;
+    if (includeSPL) {
+        request.selector = Uint8Array.from(atob(profile.selector), c => c.charCodeAt(0));
+        request.targets = Object.freeze([...request.targets, 'spl']);
+    }
+    return request;
+}
+
 // Cap bytes after content decoding. Never trust Content-Length. Fill the final
 // private image buffer directly; WebUSB sees no executable until all files pass.
 async function download(url, out, signal) {
@@ -101,7 +120,7 @@ async function download(url, out, signal) {
 export async function prepare(request, drivers, signal, progress) {
     const programs = Object.create(null), images = Object.create(null);
     for (const key of ['ddr', 'reader', ...request.targets]) {
-        const driver = drivers[key === 'spl' ? (request.files.spl.sha256 === STOCK ? 'stockSpl' : 'customSpl') : key];
+        const driver = drivers[key === 'spl' ? (request.files.spl?.sha256 === STOCK ? 'stockSpl' : 'customSpl') : key];
         const bytes = Uint8Array.from(atob(driver.data), c => c.charCodeAt(0));
         if (digest(bytes) !== driver.sha256 || (key === 'ddr' && driver.sha256 !== DDR))
             throw new Error(`Invalid ${key} RAM program`);
@@ -126,6 +145,11 @@ export async function prepare(request, drivers, signal, progress) {
         images[key] = bytes;
         if (!file.file) done += bytes.length;
         progress('download', 'Verifying firmware', done, request.downloadBytes);
+    }
+    if (request.selector) {
+        // The output pin belongs to this session only. Never add a downloadable
+        // SPL to the original plan on verifyFiles(), cancellation or retry.
+        request = {...request, files: {...request.files, spl: {size: 2 << 20, sha256: CUSTOM}}};
     }
     return {request, programs, images, stock: STOCK, custom: CUSTOM, otaFlag, minimumPebs};
 }

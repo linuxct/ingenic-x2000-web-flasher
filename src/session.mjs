@@ -6,6 +6,7 @@ import {BASE, ENTRY, READBACK, READ_RESCUE, REBOOT_RESCUE, SCAN_RESCUE, WRITE_RE
 import {BLOCK, BATCH, BOOT, MAIN, SLOTS, GROUP_END, NAND_IDS} from './disc.mjs';
 import {digest, equal, kernelSize, validateImage} from './image.mjs';
 import {ubiBlock} from './ubi.mjs';
+import {patchSpl} from './selector.mjs';
 
 const BOOT_POSITIONS = Array.from({length: MAIN - BOOT}, (_, i) => BOOT + i);
 const FLAGS = ['', 'MainOS', 'Recovery', 'Backup', 'erased'];
@@ -69,6 +70,8 @@ export class Session {
     #kit;
     #progress;
     #report;
+    #saveBackup;
+    #originals;
     #loaded;
     #started = false;
     #chip = 0;
@@ -84,11 +87,15 @@ export class Session {
     mayHaveWritten = false;
     verified = false;
 
-    constructor(rom, kit, progress, report) {
+    constructor(rom, kit, progress, report, saveBackup) {
         this.#rom = rom;
         this.#kit = kit;
         this.#progress = progress;
         this.#report = report;
+        if (kit.request.stock) {
+            this.#saveBackup = saveBackup;
+            this.#originals = {};
+        }
     }
 
     async #use(name) {
@@ -207,6 +214,15 @@ export class Session {
             if (!request.rescue) throw new Error('Recovery is pending. Resolve the pending update before installing firmware.');
             this.#summary.push('Warning: Recovery is pending. The stock updater may run on reboot.');
         }
+        if (request.selector && identity === stock) {
+            this.#progress('patch', 'Preparing the custom SPL in your browser.');
+            // #boot checked every remaining physical block against erased bytes.
+            const bytes = new Uint8Array(BOOT_POSITIONS.length * BLOCK);
+            bytes.set(first);
+            bytes.fill(255, BLOCK);
+            images.spl = patchSpl(bytes, request.selector);
+            this.#originals.spl = {bytes, sha256: stock};
+        }
         return Boolean(images.spl && request.files.spl.sha256 !== identity);
     }
 
@@ -267,12 +283,22 @@ export class Session {
                 }
             } else await this.#readPart(part, map, false);
         }
+        if (this.#originals) {
+            const keys = Object.keys(this.#originals);
+            if (keys.length) {
+                this.#progress('backup', 'Saving the original files in this browser.');
+                // Unlike a progress observer, a failed backup MUST stop the install.
+                await this.#saveBackup(this.#originals);
+                this.#summary.push(`Stock backup: ${keys.map(key => SLOTS[key]?.label ?? 'SPL').join(', ')}.`);
+            } else this.#summary.push('No matching stock files to back up.');
+            this.#originals = undefined;
+        }
         for (const group of this.#maps.keys()) await this.#scan(group);
-        this.#report(this.#summary.join('\\n'));
+        this.#report(this.#summary.join('\n'));
     }
 
     // First pass: read *all* selected data, including the last page, before
-    // authorizing any erase. Store only digests for changed blocks, not backups.
+    // authorizing any erase. Only preserve explicitly recognized stock images.
     // Final pass: remap in boot order, compare full padded blocks AND hash the
     // exact unpadded NAND stream independently of the preflight or writer.
     async #readPart(part, map, verify) {
@@ -291,14 +317,18 @@ export class Session {
             size = count * BLOCK;
             if (!verify) part.counters = [];
         }
-        const indices = positions(key, map, size);
+        const stock = !verify && this.#kit.request.stock?.[key];
+        const original = stock && new Uint8Array(stock.size);
+        const indices = positions(key, map, Math.max(size, stock?.size ?? 0));
         const stage = verify ? 'verify' : 'preflight';
         const message = `${verify ? 'Verifying' : 'Checking'} ${label}`;
         this.#progress(stage, message, 0, indices.length);
         for await (const [i, block] of this.#blocks(indices)) {
             if (check) stream.update(block.subarray(0, size - i * BLOCK));
             if (current) current.update(block);
-            if (image) {
+            if (original && i * BLOCK < stock.size)
+                original.set(block.subarray(0, stock.size - i * BLOCK), i * BLOCK);
+            if (image && i * BLOCK < size) {
                 const data = blockAt(part, i, verify ? undefined : block);
                 if (projected) projected.update(data);
                 if (!equal(block, data)) {
@@ -312,6 +342,8 @@ export class Session {
             if ((i + 1) % BATCH === 0 || i + 1 === indices.length)
                 this.#progress(stage, message, i + 1, indices.length);
         }
+        if (original && digest(original) === stock.sha256)
+            this.#originals[key] = {bytes: original, sha256: stock.sha256};
         if (current && bytesToHex(current.digest()) !== expected.currentSha256)
             throw new Error('Current MAC/calibration partition does not match the authorized device state');
         if (projected) part.projectedSha = bytesToHex(projected.digest());

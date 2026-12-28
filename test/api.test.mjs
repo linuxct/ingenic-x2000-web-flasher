@@ -2,9 +2,9 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {createFlasher, createStockRescue} from '../dist/index.mjs';
+import {createFlasher, createStockRescue, createRecoveryInstall} from '../dist/index.mjs';
 import {validateImage, crc32} from '../src/image.mjs';
-import {plan} from '../src/plan.mjs';
+import {plan, recoveryPlan} from '../src/plan.mjs';
 import {STOCK} from '../src/disc.mjs';
 import {filesystem} from './filesystem.mjs';
 
@@ -50,10 +50,26 @@ for (const [label, images] of [
 
 test('a normal build cannot opt into the emergency policy or disable verification', () => {
     assert.throws(() => createStockRescue({}), /no stock/);
+    assert.throws(() => createRecoveryInstall({}), /no Recovery/);
     const images = {mainos: manifest()};
     assert.throws(() => createFlasher({images, reboot: 'no'}), /boolean/);
     assert.throws(() => createFlasher({images, profiles: []}), /Unexpected/);
     assert.throws(() => createFlasher({images, requires: {mainos: manifest()}}), /overwritten/);
+});
+
+test('Recovery profile binds both images, forbids extra targets and requires explicit SPL consent', () => {
+    const images = {recovery: manifest(), recoveryKernel: {...manifest(), size: 2 << 20}};
+    const profiles = [{...structuredClone(images), selector: btoa('patch'), stock: {}}];
+    assert.deepEqual(recoveryPlan({images, includeSPL: false}, profiles).targets, ['recovery', 'recoveryKernel']);
+    const patched = recoveryPlan({images, includeSPL: true}, profiles);
+    assert.deepEqual(patched.targets, ['recovery', 'recoveryKernel', 'spl']);
+    assert.equal(patched.files.spl, undefined);
+    for (const includeSPL of [undefined, 'true', 1])
+        assert.throws(() => recoveryPlan({images, includeSPL}, profiles), /profile/);
+    for (const extra of ['mainos', 'mainKernel', 'ota', 'spl', 'userdata', 'mac'])
+        assert.throws(() => recoveryPlan({images: {...images, [extra]: manifest()}, includeSPL: true}, profiles), /Unexpected/);
+    images.recovery.sha256 = 'f'.repeat(64);
+    assert.throws(() => recoveryPlan({images, includeSPL: false}, profiles), /mixed/);
 });
 
 test('rejects mixed releases, never implicitly upgrades partial stock rescue to full', () => {
