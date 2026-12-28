@@ -2,7 +2,28 @@
 
 Embed a WebUSB installer in your firmware project's website. The supported board is the **FiiO SNOWSKY DISC** with 256 MiB SPI NAND. The X2000 USB ID alone is not proof of board compatibility. Do not use this on other boards before adding proper support for them.
 
-[SDCR emergency rescue](https://linuxct.github.io/snowsky-disc-custom-recovery/rescue/) uses the same engine with a restricted set of factory images.
+[Open the local-file demo](https://linuxct.github.io/ingenic-x2000-web-flasher/) · [Example source](demo/demo.mjs) · [SDCR stock rescue](https://linuxct.github.io/snowsky-disc-custom-recovery/rescue/)
+
+## Flash local files
+
+Choose a trusted image for each partition you want to replace. Leave the others empty. **Flash via USB** opens the device chooser. Selecting the Disc starts the job. No images are uploaded.
+
+```js
+import {createFlasher, imageFromFile} from './index.mjs';
+
+// On file selection, before the USB click:
+const mainos = await imageFromFile('mainos', fileInput.files[0]);
+const job = createFlasher({images: {mainos}});
+
+// Call directly from the click handler, without awaiting a file picker first.
+flashButton.onclick = () => job.flash({onProgress: console.log});
+```
+
+`imageFromFile(key, file)` checks the image format and returns a local descriptor. Its SHA-256 binds the selection to the flash, not to the publisher. Compare it with a trusted release checksum. For `mac` you must also supply `currentSha256` as described below.
+
+**Optional backup:** In a separate click, choose a folder with `const backupDirectory = await window.showDirectoryPicker({mode: 'readwrite'})`. Pass it to `job.flash({backupDirectory})`. Without it the flasher saves nothing. With it, a fresh `DISC-…` folder gets one `.mtd` per selected partition. A failed backup or readback stops the job before the first erase.
+
+`manifest.json` records SHA-256, byte length and partition-relative physical block numbers. Dumps contain all good blocks in order, without spare bytes. Keep them private. The demo reads the payload from its `mainos.mtd`, `recovery.mtd` and kernel dumps and validates it like any other image. Fixed partitions still require supported contents. **A live userdata dump is for data recovery, not a fresh UBI image.**
 
 ## Add it to a site
 

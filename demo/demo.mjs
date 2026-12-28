@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import {createFlasher, imageFromFile, isSupported} from './index.mjs';
+
+// A file selects its partition. No default images, raw offsets or server uploads.
+const partitions = {
+    mainos: ['MainOS', 'SquashFS'],
+    mainKernel: ['MainOS kernel', 'uImage'],
+    recovery: ['Recovery', 'SquashFS'],
+    recoveryKernel: ['Recovery kernel', 'uImage'],
+    ota: ['Boot selector', '1 MiB OTA record'],
+    userdata: ['Userdata', 'Fresh UBI image'],
+    mac: ['MAC / calibration', '1 MiB backup'],
+    spl: ['SPL', '2 MiB stock or SDCR'],
+};
+const field = id => document.getElementById(id);
+const status = field('status'), selection = field('selection'), flash = field('flash');
+const current = field('current'), folder = field('folder'), remove = field('remove');
+const progress = field('progress'), checksums = field('checksums');
+const selected = new Map();
+const supported = isSupported();
+let backupDirectory, job;
+
+function update() {
+    job = undefined;
+    flash.disabled = true;
+    field('report').textContent = '';
+    status.classList.remove('error');
+    field('identity').hidden = !selected.has('mac');
+    field('destination').textContent = backupDirectory?.name ?? 'None';
+    remove.hidden = !backupDirectory;
+    const note = field('backup-note');
+    note.hidden = !backupDirectory && !folder.disabled;
+    note.textContent = folder.disabled ? 'Folder backups require desktop Chrome.' :
+        'A new folder will contain verified copies of the selected partitions. Keep it private.';
+    const warnings = [];
+    if (selected.has('spl')) warnings.push('Interrupting a bootloader write can prevent startup.');
+    if (selected.has('userdata')) warnings.push('All internal userdata will be replaced.' +
+        (backupDirectory ? ' A live userdata dump is not a flashable UBI image.' : ''));
+    field('warnings').textContent = warnings.join('\n');
+
+    const images = {};
+    const list = checksums.querySelector('dl');
+    list.replaceChildren();
+    for (const [key, {image}] of selected) {
+        if (!image) continue;
+        images[key] = image;
+        const title = document.createElement('dt'), value = document.createElement('dd');
+        title.textContent = `${partitions[key][0]}: ${image.file.name}`;
+        value.textContent = image.sha256;
+        list.append(title, value);
+    }
+    checksums.hidden = !list.childElementCount;
+    if (!supported) status.textContent = 'Open this page directly in Chrome with WebUSB enabled.';
+    else if (!selected.size) status.textContent = 'Choose at least one image.';
+    else if ([...selected.values()].some(entry => entry.error)) status.textContent = 'Replace or clear the invalid files.';
+    else if (Object.keys(images).length !== selected.size) status.textContent = 'Checking local files…';
+    else if (images.mac && !current.validity.valid) status.textContent = 'Enter the current 64-digit MAC / calibration SHA-256.';
+    else {
+        if (images.mac) images.mac = {...images.mac, currentSha256: current.value.toLowerCase()};
+        try {
+            job = createFlasher({images});
+            status.textContent = `Replace: ${job.targets.map(key => partitions[key][0]).join(', ')}. ` +
+                (backupDirectory ? 'Back up first.' : 'No backup.');
+            flash.disabled = false;
+        } catch (error) {
+            status.textContent = error.message;
+            status.classList.add('error');
+        }
+    }
+}
+
+for (const [key, [name, format]] of Object.entries(partitions)) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const label = document.createElement('label'), hint = document.createElement('small');
+    label.htmlFor = key;
+    hint.textContent = format;
+    label.append(`${name} `, hint);
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.id = key;
+    const clear = document.createElement('button');
+    clear.type = 'button';
+    clear.textContent = 'Clear';
+    clear.setAttribute('aria-label', `Clear ${name}`);
+    clear.hidden = true;
+    const error = document.createElement('small');
+    error.id = `${key}-error`;
+    error.className = 'error';
+    error.hidden = true;
+    input.setAttribute('aria-describedby', error.id);
+    row.append(label, input, clear, error);
+    field('images').append(row);
+    if (key === 'mac') row.after(field('identity'));
+
+    async function change() {
+        const file = input.files[0];
+        clear.hidden = !file;
+        error.hidden = true;
+        input.removeAttribute('aria-invalid');
+        if (key === 'mac') current.value = '';
+        const entry = {};
+        if (file) selected.set(key, entry);
+        else selected.delete(key);
+        update();
+        if (!file) return;
+        try {
+            entry.image = await imageFromFile(key, file);
+        } catch (err) {
+            entry.error = err.message;
+        }
+        // A slow file must not re-select a cleared or replaced partition.
+        if (selected.get(key) !== entry) return;
+        if (entry.error) {
+            error.textContent = entry.error;
+            error.hidden = false;
+            input.setAttribute('aria-invalid', 'true');
+        }
+        update();
+    }
+    input.onchange = change;
+    clear.onclick = () => { input.value = ''; input.focus(); change(); };
+}
+
+current.oninput = update;
+folder.disabled = typeof window.showDirectoryPicker !== 'function';
+folder.onclick = async () => {
+    try {
+        backupDirectory = await window.showDirectoryPicker({mode: 'readwrite'});
+        update();
+    } catch (error) {
+        if (error.name !== 'AbortError') {
+            status.classList.add('error');
+            status.textContent = `Could not select the folder: ${error.message}\\n` +
+                (backupDirectory ? `Backup folder: ${backupDirectory.name}` : 'No backup selected.');
+        }
+    }
+};
+remove.onclick = () => { backupDirectory = undefined; update(); folder.focus(); };
+
+flash.onclick = async () => {
+    if (flash.disabled || !job) return;
+    selection.disabled = flash.disabled = true;
+    status.textContent = 'Select the X2000 USB device.';
+    try {
+        // Call flash directly in the click handler so WebUSB can open its chooser.
+        const result = await job.flash({
+            backupDirectory,
+            onProgress({message, current, total}) {
+                progress.hidden = !total;
+                if (total) progress.value = current / total;
+                status.textContent = total ? `${message} · ${Math.floor(100 * current / total)}%` : message;
+            },
+            onReport(text) { field('report').textContent = text; },
+        });
+        status.textContent = result.writtenBlocks ? `Verified. ${result.writtenBlocks} blocks written. Reboot requested.` :
+            'Everything matched. No blocks written. Reboot requested.';
+    } catch (error) {
+        if (error.cancelled) {
+            status.textContent = 'No device selected. Nothing written.';
+        } else {
+            status.classList.add('error');
+            status.textContent = `${error.message}\n` + (error.verified ? 'Flash verified. Reboot not confirmed.' :
+                error.mayHaveWritten ? 'Flash incomplete or uncertain. Keep USB connected. Do not retry blindly.' : 'No NAND writes.');
+        }
+        if (!error.mayHaveWritten && !error.verified) selection.disabled = flash.disabled = false;
+    } finally {
+        progress.hidden = true;
+    }
+};
+selection.disabled = false;
+update();

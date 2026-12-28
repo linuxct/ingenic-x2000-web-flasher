@@ -2,7 +2,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {createFlasher, createStockRescue, createRecoveryInstall} from '../dist/index.mjs';
+import {createFlasher, createStockRescue, createRecoveryInstall, imageFromFile} from '../dist/index.mjs';
 import {validateImage, crc32} from '../src/image.mjs';
 import {plan, recoveryPlan} from '../src/plan.mjs';
 import {STOCK} from '../src/disc.mjs';
@@ -13,6 +13,33 @@ const main = filesystem();
 const manifest = () => ({url: '/disc.squashfs', size: main.length, sha256: hex(main)});
 const source = bytes => ({file: new File([bytes], 'image.bin'), size: bytes.length, sha256: hex(bytes)});
 globalThis.location = new URL('https://firmware.example/project/');
+
+test('local selections stay offline and are bound to the chosen partition and hash', async t => {
+    t.mock.method(globalThis, 'fetch', () => assert.fail('Unexpected network request'));
+    const image = await imageFromFile('mainos', new File([main], 'os.squashfs'));
+    assert.equal(image.sha256, hex(main));
+    const job = createFlasher({images: {mainos: image}});
+    assert.deepEqual(job.targets, ['mainos']);
+    await job.verifyFiles();
+    await assert.rejects(imageFromFile('recovery', image.file), /S98FIIO_recovery/);
+    await assert.rejects(imageFromFile('unknown', image.file), /Unknown/);
+    await assert.rejects(imageFromFile('spl', new File([new Uint8Array(2 << 20)], 'spl.bin')), /Unsupported/);
+    await assert.rejects(job.flash({backupDirectory: null}), /backup directory/);
+    image.file = new File([new Uint8Array(main.length)], 'os.squashfs');
+    await assert.rejects(createFlasher({images: {mainos: image}}).verifyFiles(), /SHA-256/);
+});
+
+test('a logical backup restores the image extent rather than flashing the old partition tail', async () => {
+    const dump = new Uint8Array(131072).fill(255);
+    dump.set(main);
+    const size = Number(new DataView(main.buffer).getBigUint64(40, true));
+    const image = await imageFromFile('mainos', new File([dump], 'mainos.mtd'));
+    assert.equal(image.sha256, hex(main.subarray(0, size)));
+    await createFlasher({images: {mainos: image}}).verifyFiles();
+    new DataView(dump.buffer).setBigUint64(40, BigInt(dump.length + 1), true);
+    await assert.rejects(imageFromFile('mainos', new File([dump], 'mainos.mtd')), /size/);
+    await assert.rejects(imageFromFile('mainos', new File([dump.subarray(1)], 'mainos.mtd')), /size/);
+});
 
 test('takes a synchronous snapshot of the full plan, uses bounded same-origin fetch', async t => {
     const images = {mainos: manifest()};

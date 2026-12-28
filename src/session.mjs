@@ -7,6 +7,7 @@ import {BLOCK, BATCH, BOOT, MAIN, SLOTS, GROUP_END, NAND_IDS} from './disc.mjs';
 import {digest, equal, kernelSize, validateImage} from './image.mjs';
 import {ubiBlock} from './ubi.mjs';
 import {patchSpl} from './selector.mjs';
+import {PartitionBackup} from './backup.mjs';
 
 const BOOT_POSITIONS = Array.from({length: MAIN - BOOT}, (_, i) => BOOT + i);
 const FLAGS = ['', 'MainOS', 'Recovery', 'Backup', 'erased'];
@@ -39,11 +40,11 @@ function interrupted(first, stock, expectedCustom) {
 
 // Always restart the good-block stream at a partition boundary. The marker
 // bitmap is relative to the pair, but no partition can borrow its neighbour.
-export function positions(key, map, size) {
+export function positions(key, map, size, includeTail = false) {
     const {start, end, group, label, fixed} = SLOTS[key];
     if (fixed && map.some(byte => byte)) throw new Error(`Bad block at a fixed ${label} address`);
     const indices = [];
-    for (let i = start; i < end && indices.length * BLOCK < size; ++i) {
+    for (let i = start; i < end && (includeTail || indices.length * BLOCK < size); ++i) {
         const n = i - group;
         if (!(map[n >>> 3] & (1 << (n & 7)))) indices.push(i);
     }
@@ -72,6 +73,7 @@ export class Session {
     #report;
     #saveBackup;
     #originals;
+    #backup;
     #loaded;
     #started = false;
     #chip = 0;
@@ -87,11 +89,12 @@ export class Session {
     mayHaveWritten = false;
     verified = false;
 
-    constructor(rom, kit, progress, report, saveBackup) {
+    constructor(rom, kit, progress, report, saveBackup, backupDirectory) {
         this.#rom = rom;
         this.#kit = kit;
         this.#progress = progress;
         this.#report = report;
+        if (backupDirectory) this.#backup = new PartitionBackup(backupDirectory);
         if (kit.request.stock) {
             this.#saveBackup = saveBackup;
             this.#originals = {};
@@ -155,10 +158,11 @@ export class Session {
         }
     }
 
-    async #boot() {
+    async #boot(save = false) {
         const hash = sha256.create();
         let first;
-        for await (const [i, block] of this.#blocks(BOOT_POSITIONS)) {
+        const blocks = this.#blocks(BOOT_POSITIONS);
+        for await (const [i, block] of save ? this.#backup.capture('spl', BOOT_POSITIONS, blocks) : blocks) {
             if (!i) first = block;
             else if (!equal(block, BLANK)) throw new Error('Unexpected data after the SPL');
             hash.update(block);
@@ -198,7 +202,7 @@ export class Session {
         const {stock, custom, images, request} = this.#kit;
         this.#progress('identify', 'Identifying the Disc. No NAND writes.');
         await this.#rom.bootstrap(this.#kit.programs.ddr);
-        const {first, identity} = await this.#boot();
+        const {first, identity} = await this.#boot(this.#backup && request.targets.includes('spl'));
         this.#bootHash = sha256(first);
         let state;
         if (identity === stock) state = 'factory';
@@ -294,6 +298,10 @@ export class Session {
             this.#originals = undefined;
         }
         for (const group of this.#maps.keys()) await this.#scan(group);
+        if (this.#backup) {
+            const folder = await this.#backup.finish(request.targets, this.#chip);
+            this.#summary.push(`Backup verified: ${folder}`);
+        }
         this.#report(this.#summary.join('\n'));
     }
 
@@ -319,11 +327,14 @@ export class Session {
         }
         const stock = !verify && this.#kit.request.stock?.[key];
         const original = stock && new Uint8Array(stock.size);
-        const indices = positions(key, map, Math.max(size, stock?.size ?? 0));
-        const stage = verify ? 'verify' : 'preflight';
-        const message = `${verify ? 'Verifying' : 'Checking'} ${label}`;
+        // Extending a backup read must never extend the write plan below.
+        const save = Boolean(!verify && image && this.#backup);
+        const indices = positions(key, map, Math.max(size, stock?.size ?? 0), save);
+        const stage = verify ? 'verify' : save ? 'backup' : 'preflight';
+        const message = `${verify ? 'Verifying' : save ? 'Backing up' : 'Checking'} ${label}`;
         this.#progress(stage, message, 0, indices.length);
-        for await (const [i, block] of this.#blocks(indices)) {
+        const blocks = this.#blocks(indices);
+        for await (const [i, block] of save ? this.#backup.capture(key, indices, blocks) : blocks) {
             if (check) stream.update(block.subarray(0, size - i * BLOCK));
             if (current) current.update(block);
             if (original && i * BLOCK < stock.size)

@@ -2,6 +2,9 @@
 import {fields, plan, prepare, recoveryPlan} from './plan.mjs';
 import {WebRom} from './usb.mjs';
 import {Session} from './session.mjs';
+import {BLOCK, SLOTS} from './disc.mjs';
+import {digest, kernelSize, validateImage} from './image.mjs';
+import {validateUbi} from './ubi.mjs';
 
 const {drivers, profiles, recovery} = DISC_BUILD;
 let busy = false;
@@ -34,8 +37,14 @@ function installer(request) {
             await prepare(request, drivers, undefined, () => {});
         },
         async flash(callbacks = {}) {
-            fields(callbacks, recovery ? ['onProgress', 'onReport', 'onBackup'] : ['onProgress', 'onReport'], 'callback');
-            const {onProgress, onReport, onBackup} = callbacks;
+            const allowed = ['onProgress', 'onReport'];
+            if (recovery) allowed.push('onBackup');
+            else if (!profiles.length) allowed.push('backupDirectory');
+            fields(callbacks, allowed, 'callback');
+            const {onProgress, onReport, onBackup, backupDirectory} = callbacks;
+            if (backupDirectory !== undefined && (backupDirectory?.kind !== 'directory' ||
+                typeof backupDirectory.getDirectoryHandle !== 'function'))
+                throw new TypeError('Choose a writable backup directory');
             if (recovery && typeof onBackup !== 'function') throw new Error('A stock backup destination is required');
             if ([onProgress, onReport].some(f => f !== undefined && typeof f !== 'function'))
                 throw new TypeError('Invalid event callback');
@@ -50,9 +59,9 @@ function installer(request) {
                 rom = await WebRom.open();
                 window.addEventListener('beforeunload', guard);
                 wake = await navigator.wakeLock?.request('screen').catch(() => null);
-                progress('download', 'Downloading and verifying firmware', 0, request.downloadBytes);
+                progress('download', request.downloadBytes ? 'Downloading and verifying firmware' : 'Verifying local images', 0, request.downloadBytes);
                 const kit = await prepare(request, drivers, rom.signal, progress);
-                session = new Session(rom, kit, progress, text => emit(onReport, text), onBackup);
+                session = new Session(rom, kit, progress, text => emit(onReport, text), onBackup, backupDirectory);
                 return await session.run();
             } catch (cause) {
                 const error = new Error(cause.message, {cause});
@@ -68,6 +77,31 @@ function installer(request) {
             }
         },
     });
+}
+
+// Pin a local selection before the flash click. prepare() rereads that File
+// and checks the pin again before any NAND access. A local hash detects
+// changes; it cannot tell the user who published the file.
+export async function imageFromFile(key, file) {
+    if (profiles.length) throw new Error('Local images require the generic build');
+    if (key !== 'spl' && !Object.hasOwn(SLOTS, key)) throw new Error('Unknown DISC partition');
+    const slot = SLOTS[key];
+    const limit = key === 'spl' ? 2 << 20 : slot.limit;
+    if (!(file instanceof File) || !file.size) throw new Error('Choose a nonempty DISC image');
+    // Our logical dumps include unused good blocks. Take the payload extent
+    // from its header, never from the replacement image or the dump length.
+    if (file.name === `${key}.mtd` && (key.endsWith('Kernel') || key === 'mainos' || key === 'recovery')) {
+        if (file.size % BLOCK || file.size > (slot.end - slot.start) * BLOCK) throw new Error('Invalid partition backup size');
+        const header = new Uint8Array(await file.slice(0, 96).arrayBuffer());
+        const size = key.endsWith('Kernel') ? kernelSize(header) : Number(new DataView(header.buffer).getBigUint64(40, true));
+        if (size < 96 || size > file.size || size > limit) throw new Error('Invalid backed-up image size');
+        file = new File([file.slice(0, size)], file.name);
+    }
+    if (file.size > limit) throw new Error(`Image exceeds ${limit >> 20} MiB`);
+    const bytes = new Uint8Array(await Blob.prototype.arrayBuffer.call(file));
+    if (key === 'userdata') validateUbi(bytes);
+    else validateImage(key, bytes);
+    return {file, size: file.size, sha256: digest(bytes)};
 }
 
 export function createFlasher(options) {

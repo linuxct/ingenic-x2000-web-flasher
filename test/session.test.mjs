@@ -2,7 +2,10 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {createHash} from 'node:crypto';
-import {readFileSync} from 'node:fs';
+import {openAsBlob, readFileSync} from 'node:fs';
+import {mkdir, mkdtemp, open, rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {STOCK, CUSTOM} from '../src/disc.mjs';
 import {patchSpl} from '../src/selector.mjs';
 import {crc32, validateImage} from '../src/image.mjs';
@@ -154,6 +157,78 @@ function setup(targets, extra = {}) {
     const session = new Session(device, kit, () => {}, text => reports.push(text));
     return {session, device, kit, reports, stock, custom};
 }
+
+// Exercise the streaming directory contract on disk, including independent
+// reads after close. The fixture never exposes a real USB device.
+async function destination(t, fault) {
+    const root = await mkdtemp(join(tmpdir(), 'disc-backup-'));
+    t.after(() => rm(root, {force: true, recursive: true}));
+    return {
+        async getDirectoryHandle(name) {
+            this.path = join(root, name);
+            await mkdir(this.path);
+            const directory = this.path;
+            return {name, async getFileHandle(file) {
+                const path = join(directory, file);
+                return {
+                    async createWritable() {
+                        const fd = await open(path, 'wx');
+                        return {
+                            write: data => fd.writeFile(data),
+                            abort: () => fd.close(),
+                            async close() {
+                                await fd.close();
+                                if (fault === 'full') throw new Error('Disk full');
+                            },
+                        };
+                    },
+                    getFile() {
+                        if (fault !== file) return openAsBlob(path);
+                        const changed = readFileSync(path);
+                        changed[changed.length - 1] ^= 1;
+                        return new Blob([changed]);
+                    },
+                };
+            }};
+        },
+    };
+}
+
+test('backups capture the old image, not its replacement, and never extend the write set', async t => {
+    const {device, kit, custom} = setup(['recovery', 'spl']);
+    device.blocks.set(0, kernel(7)); // retained kernel is validated, never backed up or written
+    for (let i = 64; i < BOOT; i++) if (i !== 65 && i !== 263) device.bad.add(i);
+    device.blocks.set(65, image(2));
+    device.blocks.set(263, image(9));
+    const dir = await destination(t);
+    const session = new Session(device, kit, () => {}, () => {}, undefined, dir);
+    device.onWrite = () => {
+        const manifest = JSON.parse(readFileSync(join(dir.path, 'manifest.json')));
+        assert.deepEqual(Object.keys(manifest.partitions).sort(), ['recovery', 'spl']);
+        assert.deepEqual(manifest.partitions.recovery.blocks, [1, 199]);
+        assert.equal(manifest.partitions.spl.sha256, hex(custom));
+        const old = Buffer.concat([image(2), image(9)]);
+        assert.equal(manifest.partitions.recovery.sha256, hex(old));
+        assert.deepEqual(readFileSync(join(dir.path, 'recovery.mtd')), old);
+    };
+    const result = await session.run();
+    assert.deepEqual(device.writes, [65, BOOT]);
+    assert.deepEqual(device.blocks.get(263), image(9));
+    assert.equal(result.verified, true);
+    assert.equal(device.reboots, 1);
+});
+
+for (const fault of ['full', 'recovery.mtd', 'manifest.json']) test(`backup failure (${fault}) blocks all erases`, async t => {
+    const {device, kit} = setup(['recovery', 'recoveryKernel']);
+    for (let i = 1; i < BOOT; i++) if (i !== 64) device.bad.add(i);
+    const session = new Session(device, kit, () => {}, () => {}, undefined, await destination(t, fault));
+    const reason = {full: /Disk full/, 'recovery.mtd': /recovery\.mtd backup readback failed/,
+        'manifest.json': /Backup manifest readback failed/};
+    await assert.rejects(session.run(), reason[fault]);
+    assert.equal(session.mayHaveWritten, false);
+    assert.deepEqual(device.writes, []);
+    assert.equal(device.reboots, 0);
+});
 
 function recoverySetup(save, selector) {
     const targets = ['recovery', 'recoveryKernel'];

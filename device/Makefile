@@ -34,7 +34,7 @@ build/discfw-LICENSE: SHA := 3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6a
 
 # Recheck cached inputs even for an incremental, offline build.
 $(DRIVER) build/ddr.bin build/diskOS-LICENSE build/discfw-LICENSE: FORCE | build
-	@test -f $@ || curl -fsSL --max-filesize 65536 https://raw.githubusercontent.com/$(URL) -o $@
+	@test -f $@ || curl --retry 4 -fsSL --max-filesize 65536 https://raw.githubusercontent.com/$(URL) -o $@
 	@echo '$(SHA)  $@' | sha256sum -c -
 
 build:

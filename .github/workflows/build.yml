@@ -21,7 +21,7 @@ jobs:
           venv/bin/pip install unicorn==2.1.4
           echo "$PWD/venv/bin" >> "$GITHUB_PATH"
           echo "/usr/sbin" >> "$GITHUB_PATH"
-          curl -fsSLO https://github.com/ballaswag/k1-discovery/releases/download/1.0.0/mips-gcc720-glibc229.tar.gz
+          curl --retry 4 -fsSLO https://github.com/ballaswag/k1-discovery/releases/download/1.0.0/mips-gcc720-glibc229.tar.gz
           echo 'c0415a857c6b384820ec61b8a30c89e528585f3ef07d580fc856e80313c9d2e8  mips-gcc720-glibc229.tar.gz' | sha256sum -c -
           tar xzf mips-gcc720-glibc229.tar.gz
           echo "$PWD/mips-gcc720-glibc229/bin" >> "$GITHUB_PATH"
@@ -36,3 +36,31 @@ jobs:
           name: ingenic-x2000-web-flasher
           path: dist/
           if-no-files-found: error
+      - name: Stage the demo with the tested public module
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          mkdir _site
+          cp demo/{index.html,demo.css,demo.mjs} dist/{index.mjs,SHA256SUMS,LICENSE,*-LICENSE} _site/
+          cd _site && sha256sum -c SHA256SUMS
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          path: _site
+
+  deploy:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

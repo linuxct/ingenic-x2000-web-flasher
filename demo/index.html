@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Ingenic X2000 WebUSB flasher</title>
+  <link rel="stylesheet" href="./demo.css">
+  <script type="module" src="./demo.mjs"></script>
+</head>
+<body>
+<main>
+  <h1>Ingenic X2000 WebUSB flasher</h1>
+  <p>For the <strong>FiiO SNOWSKY DISC</strong> only. Choose local files for the partitions you want to replace. Empty rows stay untouched. Files aren’t uploaded.</p>
+  <fieldset id="selection" disabled>
+    <legend>Partition images</legend>
+    <div id="images"></div>
+    <div id="identity" hidden>
+      <label for="current">SHA-256 of this Disc’s current MAC / calibration partition</label>
+      <input id="current" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" pattern="[0-9a-fA-F]{64}" required>
+      <small>Use only this player’s own backup. The current hash must match before any write.</small>
+    </div>
+    <div class="row">
+      <span>Backup <small>(optional)</small></span>
+      <div><button id="folder" type="button">Choose folder…</button> <span id="destination">None</span></div>
+      <button id="remove" type="button" aria-label="Remove backup folder" hidden>Clear</button>
+    </div>
+    <small id="backup-note" hidden></small>
+  </fieldset>
+  <p id="warnings"></p>
+  <details id="checksums" hidden><summary>Image SHA-256</summary><dl></dl></details>
+  <details>
+    <summary>How to connect the Disc</summary>
+    <p>Charge and power off the Disc. Hold <b>VOL−</b>, connect a USB data cable, then release <b>VOL−</b>. In Mask ROM the screen stays blank. Connect only one Disc.</p>
+    <p>On Windows, use <a href="https://zadig.akeo.ie/" target="_blank" rel="noopener">Zadig</a> to install WinUSB for <b>A108:EAEF</b> only.</p>
+  </details>
+  <p id="notice">Choosing the USB device starts flashing. Keep it connected until verification and reboot finish.</p>
+  <button id="flash" type="button" disabled>Flash via USB</button>
+  <progress id="progress" aria-label="Flash progress" max="1" hidden></progress>
+  <output id="status" role="status">Loading flasher…</output>
+  <div id="report"></div>
+  <footer><a href="https://github.com/linuxct/ingenic-x2000-web-flasher/blob/main/demo/demo.mjs">Example source</a> · <a href="https://github.com/linuxct/ingenic-x2000-web-flasher#flash-plans">API and image formats</a> · <a href="https://linuxct.github.io/snowsky-disc-custom-recovery/rescue/">Stock rescue</a></footer>
+</main>
+</body>
+</html>
