@@ -1,6 +1,6 @@
 # Ingenic X2000 Web Flasher
 
-Embed a WebUSB installer in your firmware project's website. The supported board is the **FiiO SNOWSKY DISC** with 256 MiB SPI NAND. The X2000 USB ID alone is not proof of board compatibility. Do not use this on other boards.
+Embed a WebUSB installer in your firmware project's website. The supported board is the **FiiO SNOWSKY DISC** with 256 MiB SPI NAND. The X2000 USB ID alone is not proof of board compatibility. Do not use this on other boards before adding proper support for them.
 
 [SDCR emergency rescue](https://linuxct.github.io/snowsky-disc-custom-recovery/rescue/) uses the same engine with a restricted set of factory images.
 
