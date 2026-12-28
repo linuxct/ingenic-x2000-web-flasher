@@ -1,0 +1,87 @@
+# Ingenic X2000 Web Flasher
+
+Embed a WebUSB installer in your firmware project's website. The supported board is the **FiiO SNOWSKY DISC** with 256 MiB SPI NAND. The X2000 USB ID alone is not proof of board compatibility. Do not use this on other boards.
+
+[SDCR emergency rescue](https://linuxct.github.io/snowsky-disc-custom-recovery/rescue/) uses the same engine with a restricted set of factory images.
+
+## Add it to a site
+
+Download the `ingenic-x2000-web-flasher` artifact from a [successful build](https://github.com/linuxct/ingenic-x2000-web-flasher/actions), or [build it](#build). Host `index.mjs`, the licenses and your images on your own HTTPS origin. No server API, runtime CDN or browser extension is needed.
+
+Use the SHA-256 and exact byte length from your trusted release process. The [example publisher](example/package.mjs) generates `images.mjs` for you. To use your own UI:
+
+```js
+import {createFlasher, isSupported} from './index.mjs';
+import {images} from './images.mjs';
+
+const job = createFlasher({images: {mainos: images.mainos}, reboot: true});
+const button = document.querySelector('button');
+const status = document.querySelector('output');
+button.disabled = !isSupported();
+button.onclick = async () => {
+  button.disabled = true;
+  try {
+    const result = await job.flash({
+      onProgress({message, current, total}) {
+        status.textContent = total ? `${message} (${current}/${total})` : message;
+      },
+      onReport: text => console.info(text),
+    });
+    status.textContent = `Verified ${result.writtenBlocks} changed blocks. Reboot requested.`;
+  } catch (error) {
+    button.disabled = !error.cancelled;
+    status.textContent = error.verified ? 'Flash verified; reboot not confirmed.' :
+      error.mayHaveWritten ? `Incomplete or uncertain. Do not retry blindly. ${error.message}` :
+      `Nothing written. ${error.message}`;
+  }
+};
+```
+
+Show `job.targets` and the consequences **before** the click. Choosing the device starts the selected operation immediately, without a backup. Charge the Disc, power off, hold VOL− while connecting a USB data cable, then release VOL−. Connect one Disc. Use a top-level Chromium page. Windows requires WinUSB for **A108:EAEF**. Keep the tab open and cable connected until verification finishes.
+
+## Flash plans
+
+`createFlasher({images, requires, reboot})` accepts any nonempty subset of these eight named partitions. Omitted targets are never written. `reboot` defaults to `true`; set it to `false` to leave the player in Mask ROM. The engine determines safe order, block placement, verification and retries, not the webpage.
+
+| Image key | Disc partition | Accepted input |
+| --- | --- | --- |
+| `spl` | uboot | Complete 2 MiB verified factory or SDCR boot image, **not** a patch. Only block zero can change. |
+| `mainKernel` | kernel | DISC Linux/MIPS uImage with header and payload CRCs |
+| `mainos` | rootfs | MainOS SquashFS 4.0, LZO, up to 120 MiB |
+| `recoveryKernel` | kernel2 | DISC Linux/MIPS uImage with header and payload CRCs |
+| `recovery` | rootfs2 | Recovery SquashFS 4.0, LZO, up to 24 MiB |
+| `ota` | ota | Complete 1 MiB selector image: `ota:kernel`, `ota:kernel2` or `ota:backup`, padded to 256 bytes with spaces then erased bytes. No other data. |
+| `mac` | mac | Local 1 MiB MAC/calibration backup for **that player only**. Never ship this with a release. |
+| `userdata` | userdata | Fresh UBI container replacing all internal userdata, not a tarball, raw `.ubifs` or live NAND dump |
+
+Each entry is `{url, size, sha256}` or `{file, size, sha256}`. `file` is a local browser `File`; `url` is relative to the page or an absolute same-origin URL. No credentials or redirects. SHA-256 is lowercase hex. Large images can use `{base, chunks, size, sha256}`: `base` is a directory ending in `/`, and `chunks` lists SHA-256s of 8 MiB slices stored as `<digest>.bin` (last slice may be shorter). The whole image hash is also mandatory. `await job.verifyFiles()` checks the downloads without USB; it never replaces the checks at flash time.
+
+Use `requires: {recovery: {size, sha256}}` if your OS depends on a specific installed Recovery, for example. It checks the unmodified byte stream before and after flashing. Both kernels and filesystems can be pinned this way. An isolated kernel or filesystem install also checks the retained counterpart. Rootfs validation reads `/linuxrc`, `/sbin/init` and `/etc/inittab` through in-image symlinks and distinguishes Recovery by `S98FIIO_recovery`.
+
+**Identity restore** additionally requires `mac.currentSha256` of the exact current 1 MiB, and `mac.file` selected locally. A hash prevents an accidental overwrite of an unexpected state; it cannot prove which player a backup came from. Never copy a different player's calibration. An all-partition recovery therefore needs the owner's private backup alongside the seven other images. No wildcard, raw address or blanket erase exists.
+
+**Userdata** uses `ubinize -m 2048 -p 128KiB` with one dynamic volume 0 named `userdata` or `user_data`, and a fresh UBIFS image (`mkfs.ubifs -m 2048 -e 126976 -c 620 -F`). Use `vol_flags=autoresize` for a compact image. The writer accounts for bad blocks and UBI reserves, carries physical erase counts forward, clears stale volume data beyond the new image and verifies the projected NAND stream. This replaces internal settings and any firmware stored there.
+
+## Build
+
+Use Node.js 22.12+, GNU Make, curl, a little-endian MIPS GCC/binutils cross toolchain, `squashfs-tools`, `mtd-utils` and Python with Unicorn 2.1.4. The [workflow](.github/workflows/build.yml) uses a pinned toolchain. `CROSS` defaults to `mipsel-linux-gnu-`.
+
+```sh
+npm ci --ignore-scripts
+npm run build
+npm test
+npm run site -- public mainos=./rootfs.squashfs
+```
+
+The last command generates a standalone website in a new directory. Pass multiple `key=path` arguments to publish a combination, e.g. `recovery=./recovery-rootfs.squashfs recoveryKernel=./recovery-kernel.bin`. Private MAC files are never packaged. Test over localhost before deploying.
+
+`npm run build -- --factory verified-profiles.json` builds a **stock-only** module for rescue distributors. Supply an array with all five `{size, sha256}` descriptors per release (`spl`, `mainKernel`, `mainos`, `recoveryKernel`, `recovery`) from a verified OTA pipeline. Use `createStockRescue({images, includeMainOS: false})` or `true`. This build has no generic installation mode. Without MainOS, its kernel is identity evidence only. See [SDCR's publisher](https://github.com/linuxct/snowsky-disc-custom-recovery/blob/main/web_rescue.py).
+
+## Safety limits
+
+- Supports the [20 reviewed NAND profiles](device/nand_profiles.h) shared by the factory SPL and kernel. Unknown chips and `e5b2` are refused. No configuration can supply alternate drivers, override the layout or disable readback.
+- All selected images are staged privately and verified before bootstrapping. The flasher pre-reads all required blocks before erasing. It skips confirmed first-page bad markers separately per stream, requires consistent corrected reads, and stops on uncorrectable source data, unstable markers, a changed map or insufficient space. It never relocates SPL, OTA or calibration.
+- Dedicated RAM programs recheck the chip, selector, boot identity, hashes and target boundaries. Only confirmed erase/program/verification failures on the just-written stream block permit up to three whole-block attempts. No replay on USB loss. Every changed block gets immediate readback, followed by a separate complete comparison and SHA-256 verification. The SPL is last. A torn known SPL also requires a complete matching stock kernel. The selector is preserved unless explicitly selected.
+- Experimental. A verified transfer is **not** a boot test. There is no atomic rollback. Power loss, hardware faults or incompatible firmware can leave a player unbootable. An unknown layout, damaged identity, or unreadable required page may make recovery impossible with this tool. Host the installer and pinned release metadata on a trusted origin: a site that can replace the JavaScript can replace its checks.
+
+Derived from [SDCR](https://github.com/linuxct/snowsky-disc-custom-recovery/tree/01abf6f78fc13a878989f6d14af6d4a6898c495b). Thanks to Oleg Antonyan for [discfw's NAND work and safety guidance](https://github.com/olegantonyan/discfw/blob/master/docs/HARDWARE.md#flash), and to [diskOS](https://github.com/b0hemia/diskos) for the DDR stage. [AGPL-3.0](LICENSE); the RAM code uses GPL-3.0-or-later. Distribute corresponding source and included third-party notices. No FiiO firmware is included.

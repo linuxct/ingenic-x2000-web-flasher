@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {createFlasher, createStockRescue} from '../dist/index.mjs';
+import {validateImage, crc32} from '../src/image.mjs';
+import {plan} from '../src/plan.mjs';
+import {STOCK} from '../src/disc.mjs';
+import {filesystem} from './filesystem.mjs';
+
+const hex = data => createHash('sha256').update(data).digest('hex');
+const main = filesystem();
+const manifest = () => ({url: '/disc.squashfs', size: main.length, sha256: hex(main)});
+const source = bytes => ({file: new File([bytes], 'image.bin'), size: bytes.length, sha256: hex(bytes)});
+globalThis.location = new URL('https://firmware.example/project/');
+
+test('takes a synchronous snapshot of the full plan, uses bounded same-origin fetch', async t => {
+    const images = {mainos: manifest()};
+    const job = createFlasher({images});
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+        assert.equal(url, 'https://firmware.example/disc.squashfs');
+        assert.equal(opts.redirect, 'error');
+        assert.equal(opts.mode, 'same-origin');
+        assert.equal(opts.credentials, 'omit');
+        return new Response(main);
+    });
+    images.mainos.sha256 = 'f'.repeat(64);
+    images.mainos.url = 'https://wrong.example/';
+    images.spl = {};
+    await job.verifyFiles();
+    assert.deepEqual(job.targets, ['mainos']);
+    assert.throws(() => job.targets.push('spl'));
+    assert.equal(job.downloadBytes, main.length);
+});
+
+for (const [label, images] of [
+    ['empty', {}], ['raw NAND', {offset: 0}], ['unknown target', {mainOS: manifest()}],
+    ['prototype key', JSON.parse('{"__proto__":{}}')], ['unapproved SPL', {spl: {...manifest(), size: 2 << 20}}],
+    ['replace identity with download', {mac: {...manifest(), size: 1 << 20}}],
+    ['oversized', {mainos: {...manifest(), size: 128 << 20}}], ['truncated OTA', {ota: manifest()}],
+    ['negative', {mainos: {...manifest(), size: -1}}], ['not an integer', {recovery: {...manifest(), size: 1.5}}],
+    ['bad SHA', {mainos: {...manifest(), sha256: '00'}}], ['disabling safety checks', {mainos: {...manifest(), verify: false}}],
+    ['cross-origin', {mainos: {...manifest(), url: '//evil.example/image'}}],
+    ['data URL', {mainos: {...manifest(), url: 'data:,test'}}],
+    ['credentials', {mainos: {...manifest(), url: 'https://user@firmware.example/image'}}],
+    ['getters', {get mainos() {throw new Error('getter called');}}],
+]) test(`rejects ${label} before USB`, () => {
+    assert.throws(() => createFlasher({images}), error => !/getter called/.test(error.message));
+});
+
+test('a normal build cannot opt into the emergency policy or disable verification', () => {
+    assert.throws(() => createStockRescue({}), /no stock/);
+    const images = {mainos: manifest()};
+    assert.throws(() => createFlasher({images, reboot: 'no'}), /boolean/);
+    assert.throws(() => createFlasher({images, profiles: []}), /Unexpected/);
+    assert.throws(() => createFlasher({images, requires: {mainos: manifest()}}), /overwritten/);
+});
+
+test('rejects mixed releases, never implicitly upgrades partial stock rescue to full', () => {
+    const images = {spl: {...manifest(), sha256: STOCK, size: 2 << 20}, recovery: manifest(),
+        recoveryKernel: {...manifest(), size: 1 << 20}, mainos: manifest(), mainKernel: {...manifest(), size: 1 << 20}};
+    const profiles = [structuredClone(images)];
+    const partial = plan({images, includeMainOS: false}, profiles);
+    assert.deepEqual(partial.targets, ['recovery', 'recoveryKernel', 'spl']);
+    assert.equal(partial.files.mainos, undefined);
+    assert.equal(partial.files.mainKernel.sha256, images.mainKernel.sha256);
+    assert.throws(() => plan({images}, profiles), /stock rescue profile/);
+    images.recovery.sha256 = '1'.repeat(64);
+    assert.throws(() => plan({images, includeMainOS: true}, profiles), /mixed stock/);
+});
+
+for (const [label, response, error] of [
+    ['short', () => new Response(main.slice(1)), /Truncated/],
+    ['oversized', () => new Response(new Uint8Array(main.length + 1)), /Oversized/],
+    ['modified', () => new Response(new Uint8Array(main.length)), /SHA-256/],
+    ['partial', () => new Response(main, {status: 206}), /206/],
+]) test(`${label} download cannot be installed`, async t => {
+    t.mock.method(globalThis, 'fetch', response);
+    await assert.rejects(createFlasher({images: {mainos: manifest()}}).verifyFiles(), error);
+});
+
+test('chunk hashes and assembled image digest are independently mandatory', async t => {
+    const item = {base: './data/', size: main.length, sha256: hex(main), chunks: [hex(main)]};
+    t.mock.method(globalThis, 'fetch', async () => new Response(main));
+    const verify = () => createFlasher({images: {mainos: item}}).verifyFiles();
+    await verify();
+    item.sha256 = 'f'.repeat(64);
+    await assert.rejects(verify(), /mainos SHA-256/);
+    item.chunks[0] = item.sha256;
+    await assert.rejects(verify(), /chunk SHA-256/);
+});
+
+test('cannot substitute Recovery, empty MAC or a non-canonical OTA even with the correct digest', async () => {
+    const verify = images => createFlasher({images}).verifyFiles();
+    await assert.rejects(verify({mainos: source(filesystem(true))}), /Recovery/);
+    const empty = new Uint8Array(1 << 20).fill(255);
+    await assert.rejects(verify({mac: {...source(empty), currentSha256: hex(empty)}}), /calibration/);
+    empty.set(new TextEncoder().encode('ota:backup'.padEnd(256)));
+    await verify({ota: source(empty)});
+    empty[131072] = 4;
+    await assert.rejects(verify({ota: source(empty)}), /OTA/);
+});
+
+test('even a valid header CRC cannot authorize a wrong-architecture or corrupted kernel', () => {
+    const kernel = new Uint8Array(131072);
+    const view = new DataView(kernel.buffer);
+    const seal = () => {
+        view.setUint32(4, 0);
+        view.setUint32(4, crc32(kernel.subarray(0, 64)));
+    };
+    [0x27051956, 0, 0, kernel.length - 64, 0x80f00000, 0x80f00000, crc32(kernel.subarray(64)), 0x05050200]
+        .forEach((value, i) => view.setUint32(i * 4, value));
+    seal();
+    kernel[500]++;
+    assert.throws(() => validateImage('mainKernel', kernel), /payload CRC/);
+    kernel[500]--;
+    kernel[29]++;
+    seal();
+    assert.throws(() => validateImage('mainKernel', kernel), /header/);
+});
+
+test('the built API requires a top-level user click and serializes native choosers', async t => {
+    const window = globalThis.window = Object.assign(new EventTarget(), {isSecureContext: true});
+    const activation = navigator.userActivation = {isActive: true};
+    let rejectChooser, calls = 0;
+    navigator.usb = {requestDevice: () => {++calls; return new Promise((_, reject) => {rejectChooser = reject;});}};
+    t.after(() => {delete globalThis.window; delete navigator.userActivation; delete navigator.usb;});
+    const job = createFlasher({images: {mainos: manifest()}});
+    await assert.rejects(job.flash(), /directly/);
+    window.top = window;
+    activation.isActive = false;
+    await assert.rejects(job.flash(), /user click/);
+    assert.equal(calls, 0);
+    activation.isActive = true;
+    const flash = job.flash();
+    assert.equal(calls, 1);
+    await assert.rejects(job.flash(), /already running/);
+    rejectChooser(new DOMException('Cancelled', 'NotFoundError'));
+    await assert.rejects(flash, e => e.cancelled && !e.mayHaveWritten && !e.verified);
+    assert.equal(calls, 1);
+});

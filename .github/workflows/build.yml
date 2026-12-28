@@ -1,0 +1,38 @@
+name: X2000 WebUSB
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CROSS: mips-linux-gnu-
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build and emulation tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools mtd-utils python3-venv
+          python3 -m venv venv
+          venv/bin/pip install unicorn==2.1.4
+          echo "$PWD/venv/bin" >> "$GITHUB_PATH"
+          echo "/usr/sbin" >> "$GITHUB_PATH"
+          curl -fsSLO https://github.com/ballaswag/k1-discovery/releases/download/1.0.0/mips-gcc720-glibc229.tar.gz
+          echo 'c0415a857c6b384820ec61b8a30c89e528585f3ef07d580fc856e80313c9d2e8  mips-gcc720-glibc229.tar.gz' | sha256sum -c -
+          tar xzf mips-gcc720-glibc229.tar.gz
+          echo "$PWD/mips-gcc720-glibc229/bin" >> "$GITHUB_PATH"
+      - name: Build, run the linked MIPS probes in Unicorn and test WebUSB
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          npm test
+          cd dist && sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ingenic-x2000-web-flasher
+          path: dist/
+          if-no-files-found: error

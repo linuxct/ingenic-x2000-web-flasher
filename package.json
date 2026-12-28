@@ -1,0 +1,18 @@
+{
+  "name": "ingenic-x2000-web-flasher",
+  "version": "0.1.0",
+  "description": "WebUSB firmware installer for the SNOWSKY DISC X2000 Mask ROM",
+  "license": "AGPL-3.0-or-later",
+  "repository": "github:linuxct/ingenic-x2000-web-flasher",
+  "type": "module",
+  "exports": "./dist/index.mjs",
+  "files": ["dist", "example", "src"],
+  "engines": {"node": ">=22.12"},
+  "scripts": {
+    "build": "make -C device all && node build.mjs",
+    "test": "make -C device test && node --test test/*.test.mjs",
+    "site": "node example/package.mjs"
+  },
+  "dependencies": {"@noble/hashes": "2.0.1"},
+  "devDependencies": {"esbuild": "0.25.12"}
+}

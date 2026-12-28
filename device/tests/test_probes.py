@@ -1,0 +1,387 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise the linked RAM binaries with synthetic NAND, never USB."""
+import os
+from pathlib import Path
+import unittest
+
+from interrupted import CUSTOM, STOCK
+from model import (ANCHOR, BLANK, BLOCK, Board, ECC, EMPTY_PAGE, MAIN, MAIL, NAMES, OTA,
+                   PAGE, READ, READBACK, REBOOT, RECOVERY, SCAN, TARGET, WRITE, digest, record)
+
+ROOT = RECOVERY + 64 * 64
+STOCK_BLOCK = bytes.fromhex('fe425319de192ce1bbefe1065e419ad7fb054343d48e98db7bdfac9d98d93123')
+SCOPES = {'recoveryKernel': (0, 63), 'recovery': (64, 263), 'stockSpl': (264, 264),
+          'customSpl': (264, 264), 'mainKernel': (280, 343), 'mainos': (344, 1367),
+          'ota': (1368, 1368), 'mac': (1376, 1383), 'userdata': (1384, 2047)}
+
+
+def selector(flag):
+    return record(flag) + BLANK[PAGE:]
+
+
+class Probes(unittest.TestCase):
+    def no_unlock(self, board):
+        self.assertNotIn(0x1f, board.commands)
+        self.assertFalse(board.changes)
+
+    def test_scopes_and_forbidden_commands(self):
+        indices = {265, 279, 1369, 1375, 2048, 0xffffffff, *(i for bounds in SCOPES.values() for i in bounds)}
+        for name, (first, last) in SCOPES.items():
+            b = Board(name)
+            for i in sorted(indices):
+                if first <= i <= last:
+                    continue
+                with self.subTest(probe=name, index=i):
+                    self.assertEqual(b.write(i).error, 1)
+            for command in (READ, SCAN, REBOOT, 0x32544553, 0x59414c50, 0x52454357):
+                b.approve(first)
+                self.assertEqual(b.step(command, first).error, 1)
+            self.no_unlock(b)
+            self.assertFalse(b.watchdog)
+        b = Board()
+        for command in (WRITE, 0x32544553, 0x59414c50, 0x52454357):
+            b.approve(64)
+            self.assertEqual(b.step(command, 64).error, 1)
+        self.no_unlock(b)
+
+    def test_first_last_physical_addresses_and_pending_selector(self):
+        for name, limits in SCOPES.items():
+            if name in ('stockSpl', 'customSpl', 'ota'):
+                continue
+            b = Board(name, 0xc222)
+            slot = 2 if name == 'mainKernel' else 1
+            if slot == 2:
+                b.pages[RECOVERY] = b.pages.pop(MAIN)
+            b.pages[OTA] = record(2)
+            for i in limits:
+                page = (RECOVERY + 64 * i) if i < 264 else (MAIN + 64 * (i - 280)) if i < 1368 else i * 64
+                with self.subTest(probe=name, index=i):
+                    reply = b.write(i, flag=2, slot=slot)
+                    self.assertEqual((reply.error, reply.erased, reply.flag), (0, 1, 2))
+                    self.assertEqual(b.changes[-2:], [(0xd8, page), (0x10, page)])
+                    self.assertEqual(b.uc.mem_read(READBACK, BLOCK), TARGET)
+                    self.assertEqual(b.features[0xa0], 0x38)
+                    self.assertEqual(b.pages[OTA], record(2))
+
+    def test_discovery_sparse_reads_and_invalid_requests(self):
+        b = Board()
+        b.addressed_id = 0xffff
+        first = b.step(READ, 264, 0)
+        self.assertEqual((first.chip, first.error), (b.chip, 0))
+        self.assertEqual(b.step(READ, 272).error, 0)
+        b.status[0] = 0x10
+        self.assertEqual(b.step(READ, 264).error, 24)
+        for i in (0, 272, 280):
+            self.assertEqual(b.step(READ, i, 0).error, 1)
+        for i in (1, 2048, 0xfffffff8, 255 << 16, 264 | 1 << 16, 1 << 24):
+            self.assertEqual(b.step(READ, i).error, 1)
+        for i in (8, 264, 288, 1369, 1377, 1392, 2048):
+            self.assertEqual(b.step(SCAN, i).error, 1)
+        b.pages[RECOVERY + 64] = TARGET[:PAGE]
+        b.pages[RECOVERY + 7 * 64] = ANCHOR[:PAGE]
+        b.markers[RECOVERY] = 0
+        b.status[RECOVERY + 7 * 64 + 2] = 0x10
+        reply = b.step(READ, 0x7d << 16)
+        self.assertEqual((reply.error, reply.mask, reply.corrected), (0, 2, 1))
+        self.assertEqual(b.uc.mem_read(READBACK, BLOCK * 2), TARGET + ANCHOR)
+        self.assertNotIn(RECOVERY, b.reads)
+        b.pages[MAIN + 1087 * 64] = TARGET[:PAGE]
+        self.assertEqual(b.step(READ, 1360 | 0x7f << 16).error, 0)
+        self.assertEqual(b.uc.mem_read(READBACK, BLOCK), TARGET)
+        self.no_unlock(b)
+
+    def test_extended_maps_and_sparse_reads(self):
+        for start, count in ((1368, 8), (1376, 8), (1384, 664)):
+            b = Board()
+            last = start + count - 1
+            b.markers[(start + 1) * 64] = 0xfe
+            b.markers[last * 64] = 0
+            b.uc.mem_write(READBACK, b'\xff' * 84)
+            self.assertEqual(b.step(SCAN, start).error, 0)
+            expected = bytearray((count + 31) // 32 * 4)
+            expected[0] = 2
+            expected[count // 8 - 1] |= 128
+            self.assertEqual(b.uc.mem_read(READBACK, len(expected)), expected)
+            del b.markers[last * 64]
+            b.pages[last * 64] = TARGET[:PAGE]
+            self.assertEqual(b.step(READ, (last - 7) | (0x7f << 16)).error, 0)
+            self.assertEqual(b.uc.mem_read(READBACK, BLOCK), TARGET)
+            self.no_unlock(b)
+
+    def test_exact_selector_repair_and_acknowledgement(self):
+        b = Board()
+        del b.pages[OTA]
+        reply = b.step(READ, 1368 | (0xfe << 16))
+        self.assertEqual((reply.error, reply.flag, reply.selected.rstrip(b'\0')), (0, 4, b'erased'))
+        self.assertEqual(b.step(REBOOT, 4).error, 9)
+        self.assertFalse(b.watchdog)
+        for probe in SCOPES.keys() - {'ota'}:
+            b = Board(probe)
+            del b.pages[OTA]
+            self.assertEqual(b.write(SCOPES[probe][0], flag=4).error, 8)
+            self.no_unlock(b)
+        for old, new in ((4, 1), (1, 2), (2, 3)):
+            b = Board('ota')
+            before = BLANK if old == 4 else selector(old)
+            b.pages[OTA] = before[:PAGE]
+            reply = b.write(1368, before=before, data=selector(new), flag=old)
+            self.assertEqual((reply.error, reply.flag, reply.erased), (0, old, 1))
+            self.assertEqual(b.changes, [(0xd8, OTA), (0x10, OTA)])
+            self.assertEqual(b.uc.mem_read(READBACK, BLOCK), selector(new))
+
+    def test_selector_blocks_extra_data_and_fixed_addresses_never_retry(self):
+        b = Board('ota')
+        for data in (BLANK, TARGET, selector(2)[:-1] + b'X', NAMES[1].ljust(BLOCK, b'\xff')):
+            self.assertEqual(b.write(1368, before=selector(1), data=data).error, 8)
+        b.pages[OTA + 8 * 64 - 1] = bytes(PAGE)
+        self.assertEqual(b.write(1368, before=selector(1), data=selector(2)).error, 8)
+        self.no_unlock(b)
+        for probe, index, before, data in (('ota', 1368, selector(1), selector(2)),
+                                            ('mac', 1383, BLANK, TARGET)):
+            b = Board(probe)
+            b.failure = 'program'
+            reply = b.write(index, before=before, data=data)
+            self.assertEqual((reply.error, reply.erased), (13, 1))
+            self.assertEqual(b.changes, [(0xd8, index * 64), (0x10, index * 64)])
+            self.assertEqual(b.features[0xa0], 0x38)
+
+    def test_selector_watchdog_and_button_echo(self):
+        for flag in (1, 2, 3):
+            b = Board()
+            b.pages[OTA] = record(flag)
+            b.keys = 0x8000 if flag == 1 else 0
+            b.status[OTA + 4] = 0x10
+            self.assertEqual(b.step(REBOOT, 1 + flag % 3).error, 9)
+            self.assertFalse(b.watchdog)
+            reply = b.step(REBOOT, flag)
+            self.assertEqual((reply.error, reply.flag, reply.held, reply.corrected, reply.mask),
+                             (0, flag, b.keys, 0, 0))
+            self.assertEqual(reply.selected.rstrip(b'\0'), NAMES[2 if b.keys else flag])
+            self.assertEqual(b.watchdog, [(0x3c, 65536), (4, 0), (8, 0), (0, 1024), (12, 26), (4, 1)])
+            self.no_unlock(b)
+        b.failure = 'watchdog'
+        self.assertEqual(b.step(REBOOT, 3).error, 33)
+
+    def test_all_factory_profiles(self):
+        # Feed every permissible high nibble, including reserved bits beyond
+        # the ECC field; fail codes on either marker load must stop the read.
+        for chip, (width, failed) in ECC.items():
+            with self.subTest(chip=hex(chip)):
+                b = Board(chip=chip)
+                p = ROOT + 64
+                request = 64 | (0xfd << 16)
+                mask = (1 << width) - 1
+                valid = [v for v in range(16) if v & mask not in failed]
+                b.pages[p] = TARGET[:PAGE]
+                b.status[p] = iter([0x10, 0, 0, 0])
+                for i, nibble in enumerate(valid):
+                    b.status[p + 2 + i] = nibble << 4
+                reply = b.step(READ, request)
+                self.assertEqual((reply.error, reply.mask, reply.corrected),
+                                 (0, 1, 1 + sum(bool(n & mask) for n in valid)))
+                self.assertEqual(b.reads.count(p), 4)
+                self.assertEqual(b.uc.mem_read(READBACK, BLOCK), TARGET)
+                for code in failed:
+                    b.status[p] = iter([0, code << 4])
+                    reply = b.step(READ, request)
+                    self.assertEqual((reply.error, reply.bouncing), (28, p * 256 + (code << 4)))
+                self.no_unlock(b)
+                b = Board('recovery', chip)
+                self.assertEqual(b.write(65).error, 0)
+                self.assertEqual(b.changes, [(0xd8, p), (0x10, p)])
+
+    def test_markers_are_not_ecc_and_page_one_is_only_a_guard(self):
+        for index, first, count in ((0, RECOVERY, 264), (280, MAIN, 1088)):
+            b = Board()
+            b.markers[first] = iter([0xaa00, 0x1200])
+            b.status[first] = 0x20
+            b.markers[first + 64 + 1] = 0
+            b.markers[first + 64 * (count - 1)] = 0xfe
+            b.status[first + 128] = 0x20
+            reply = b.step(SCAN, index)
+            self.assertEqual((reply.error, reply.mask, reply.corrected), (0, 0, 0))
+            size = (count + 31) // 32 * 4
+            expected = bytearray(size)
+            expected[0], expected[count // 8 - 1] = 1, 128
+            self.assertEqual(b.uc.mem_read(READBACK, size), expected)
+            self.assertEqual(b.reads.count(first), 2)
+            self.assertNotIn(first + 65, b.reads)
+            self.assertEqual(b.step(READ, index | (0xfd << 16)).error, 6)
+            b.markers[first] = iter([0, 1])
+            self.assertEqual(b.step(SCAN, index).error, 16)
+            self.no_unlock(b)
+
+    def test_unsupported_and_changed_chip(self):
+        for chip in (0, 0xffff, 0x1234, 0xe5b2):
+            for probe in ('reader', *SCOPES):
+                b = Board(probe, chip)
+                reply = b.step(READ, 264) if probe == 'reader' else b.write(SCOPES[probe][0])
+                self.assertEqual((reply.error, reply.erased), (3, 0))
+                self.no_unlock(b)
+        b = Board('recovery')
+        b.addressed_id = 0xe5b2  # A second RDID could otherwise return an allowed part.
+        self.assertEqual(b.write(64).error, 3)
+        b.addressed_id = None
+        for chip in (0, 0xc222, 0xe5b2):
+            b.approve(64)
+            self.assertEqual(b.step(WRITE, 64, chip).error, 1)
+        self.no_unlock(b)
+
+    def test_approval_is_consumed_even_on_failure(self):
+        b = Board('recovery')
+        b.approve(64)
+        b.uc.mem_write(MAIL + 68, bytes(4))
+        self.assertEqual(b.step(WRITE, 64).error, 1)
+        b.approve(64)
+        self.assertEqual(b.step(WRITE, 65).error, 1)
+        self.assertEqual(b.step(WRITE, 64).error, 1)
+        b.approve(64, flag=3)
+        self.assertEqual(b.step(WRITE, 64).error, 9)
+        b.pages[OTA] = record(3)
+        b.start()  # No fresh request.
+        self.assertEqual(b.step(WRITE, 64).error, 1)
+        self.no_unlock(b)
+        self.assertEqual(b.write(64, flag=3).error, 0)
+        b.start()
+        self.assertEqual(b.step(WRITE, 64).error, 1)
+        self.assertEqual(len(b.changes), 2)
+
+    def test_no_unlock_on_source_or_metadata_faults(self):
+        for field, page, value, error in (
+                ('features', 0xa0, 0, 25), ('features', 0xb0, 0, 4),
+                ('pages', OTA, record(2)[:-1] + b'X', 8), ('pages', OTA + 63, bytes(PAGE), 8),
+                ('markers', OTA + 1, iter([255, 0]), 16), ('markers', 0, 0, 6),
+                ('markers', ROOT + 1, 0, 6), ('markers', ROOT, iter([0, 255]), 16),
+                ('status', 1, 0x10, 24), ('status', OTA + 3, 0x20, 28),
+                ('status', ROOT + 63, 0x20, 28), ('status', MAIN + 10, 0x20, 28),
+                ('pages', MAIN, EMPTY_PAGE, 32), ('pages', 0, bytes(PAGE), 31),
+                ('pages', ROOT + 5, bytes(PAGE), 29)):
+            with self.subTest(field=field, page=page):
+                b = Board('recovery')
+                getattr(b, field)[page] = value
+                reply = b.write(64)
+                self.assertEqual((reply.error, reply.erased), (error, 0))
+                self.no_unlock(b)
+        b = Board('recovery')
+        self.assertEqual(b.write(64, after=bytes(32)).error, 30)
+        self.assertEqual(b.write(64, data=BLANK).error, 30)
+        self.no_unlock(b)
+
+    def test_torn_boot_requires_exact_stream_and_pinned_slot(self):
+        b = Board('recoveryKernel')
+        for page in (0, 11):  # unknown program prefix or substituted table
+            b.pages[page] = bytes(PAGE)
+            image = bytearray(BLANK)
+            image[page * PAGE:(page + 1) * PAGE] = bytes(PAGE)
+            self.assertEqual(b.write(0, boot=image).error, 7)
+            del b.pages[page]
+        for slot in (0, 2, 3):
+            self.assertEqual(b.write(0, slot=slot).error, 32)
+        b.pages[RECOVERY] = ANCHOR[:PAGE]
+        self.assertEqual(b.write(0, slot=2, before=ANCHOR).error, 32)
+        b.markers[MAIN] = 0
+        b.status[MAIN] = 0x20
+        self.assertEqual(b.write(1).error, 32)
+        b.pages[MAIN + 64] = ANCHOR[:PAGE]
+        self.assertEqual(b.write(1, anchor=TARGET).error, 32)
+        self.no_unlock(b)
+        self.assertEqual(b.write(1).error, 0)
+        self.assertEqual(b.changes, [(0xd8, RECOVERY + 64), (0x10, RECOVERY + 64)])
+
+    def test_spl_is_stock_only_and_tail_must_be_erased(self):
+        b = Board('stockSpl')
+        self.assertEqual(b.write(264).error, 31)
+        self.assertEqual(b.write(264, before=TARGET, after=STOCK_BLOCK).error, 31)
+        b.pages[MAIN - 1] = bytes(PAGE)
+        self.assertEqual(b.write(264, after=STOCK_BLOCK).error, 31)
+        del b.pages[MAIN - 1]
+        self.assertEqual(b.write(264, after=STOCK_BLOCK).error, 30)
+        self.no_unlock(b)
+
+    def test_custom_spl_requires_known_stock_not_an_interrupted_source(self):
+        b = Board('customSpl')
+        custom = bytes.fromhex('932d6712987c736eaf49dec096785cf8bbde138bbf99668cb4ec6aa449d91237')
+        self.assertEqual(b.write(264).error, 31)
+        self.assertEqual(b.write(264, after=custom).error, 31)
+        self.no_unlock(b)
+
+    def test_corrected_data_drift_and_confirmed_readback(self):
+        for page, first, error in ((OTA, record(1), 9), (MAIN, ANCHOR[:PAGE], 32), (ROOT, EMPTY_PAGE, 29)):
+            b = Board('recovery')
+            b.pages[page] = iter([first, bytes(PAGE)])
+            b.status[page] = 0x10
+            self.assertEqual(b.write(64).error, error)
+            self.no_unlock(b)
+        b = Board()
+        b.pages[ROOT] = iter([EMPTY_PAGE, bytes(PAGE)])
+        b.status[ROOT] = 0x10
+        self.assertEqual(b.step(READ, 64 | (0xfe << 16)).error, 29)
+        b = Board('recovery')
+        b.status = {OTA + 3: 0x10, MAIN + 2: 0x10, ROOT + 4: 0x10}
+        reply = b.write(64)
+        self.assertEqual((reply.error, reply.mask, reply.corrected), (0, 1, 2))
+        self.assertEqual([b.reads.count(p) for p in b.status], [2, 2, 4])
+
+    def test_limited_attempts_and_protection_restored(self):
+        for failure, error, attempts in (('unlock', 11, 0), ('erase', 12, 3), ('program', 13, 3),
+                                         ('verify', 14, 3), ('relock', 15, 1)):
+            with self.subTest(failure=failure):
+                b = Board('recovery')
+                b.failure = failure
+                reply = b.write(64)
+                self.assertEqual((reply.error, reply.erased), (error, int(attempts > 0)))
+                self.assertEqual([p for cmd, p in b.changes if cmd == 0xd8], [ROOT] * attempts)
+                if failure != 'relock':
+                    self.assertEqual(b.features[0xa0], 0x38)
+        b = Board('recovery')
+        b.status[ROOT + 3] = iter([0, 0x20, 0])
+        reply = b.write(64)
+        self.assertEqual((reply.error, reply.bouncing), (0, 0))
+        self.assertEqual(b.changes, [(0xd8, ROOT), (0x10, ROOT)] * 2)
+        self.assertEqual(b.features[0xa0], 0x38)
+
+    def test_no_retry_after_unknown_io_or_marker_drift(self):
+        for field, page, values, error in (('status', ROOT, [0, 0, 1], 2),
+                                            ('markers', ROOT, [255, 255, 0, 0], 6),
+                                            ('markers', ROOT + 1, [255, 255, 0, 255], 16)):
+            b = Board('recovery')
+            getattr(b, field)[page] = iter(values)
+            reply = b.write(64)
+            self.assertEqual((reply.error, reply.erased), (error, 1))
+            self.assertEqual(b.changes, [(0xd8, ROOT)])
+            self.assertEqual(b.features[0xa0], 0x38)
+
+    @unittest.skipUnless(os.environ.get('SPL_STOCK') and os.environ.get('SPL_SELECTOR'),
+                         'optional verified FiiO 2.73 mtd0 and SDCR selector')
+    def test_real_custom_spl_only_from_stock(self):
+        stock = Path(os.environ['SPL_STOCK']).read_bytes()
+        self.assertEqual(digest(stock).hex(), STOCK)
+        image = bytearray(stock)
+        image[0x2940:0x2a0c] = Path(os.environ['SPL_SELECTOR']).read_bytes()
+        image[9], image[15] = 0x20, 0x24
+        self.assertEqual(digest(image).hex(), CUSTOM)
+        b = Board('customSpl')
+        for p in range(64):
+            b.pages[p] = stock[p * PAGE:(p + 1) * PAGE]
+        reply = b.write(264, before=stock[:BLOCK], boot=stock[:BLOCK], data=bytes(image[:BLOCK]))
+        self.assertEqual((reply.error, reply.erased), (0, 1))
+        self.assertEqual([p for cmd, p in b.changes if cmd == 0xd8], [0])
+        self.assertEqual(b.uc.mem_read(READBACK, BLOCK), image[:BLOCK])
+
+    @unittest.skipUnless(os.environ.get('SPL_STOCK'), 'optional verified FiiO 2.73 mtd0')
+    def test_real_stock_restore_and_no_boot_retry(self):
+        image = Path(os.environ['SPL_STOCK']).read_bytes()
+        self.assertEqual(digest(image).hex(), STOCK)
+        for failure, error in (('erase', 12), ('', 0)):
+            b = Board('stockSpl')
+            b.failure = failure
+            reply = b.write(264, data=image[:BLOCK])
+            self.assertEqual((reply.error, reply.erased), (error, 1))
+            self.assertEqual([p for cmd, p in b.changes if cmd == 0xd8], [0])
+            self.assertEqual(b.features[0xa0], 0x38)
+            if not error:
+                self.assertEqual(b.uc.mem_read(READBACK, BLOCK), image[:BLOCK])
+
+
+if __name__ == '__main__':
+    unittest.main()
