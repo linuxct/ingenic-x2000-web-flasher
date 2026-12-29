@@ -116,8 +116,15 @@ function fileRow(key, name, format, change) {
 for (const [key, [name, format]] of Object.entries(partitions)) {
     const source = fileRow(key, name, format, () => change(source));
     if (key === 'mac') source.row.after(field('identity'));
-    const patch = key === 'spl' && fileRow('selector', 'Patch SPL', 'Optional SDCR selector', () => change(patch));
-    if (patch) patch.row.hidden = true;
+    const patch = key === 'spl' && fileRow('selector', 'PLAY shortcut', 'Optional SDCR patch', () => change(patch));
+    if (patch) {
+        const help = document.createElement('small');
+        help.id = 'shortcut-help';
+        help.textContent = 'Leave blank to keep the stock bootloader. Choose custom-spl-patch.bin to open SDCR by holding PLAY at power-on.';
+        patch.input.setAttribute('aria-describedby', `${help.id} ${patch.error.id}`);
+        patch.row.append(help);
+        patch.row.hidden = true;
+    }
 
     async function change(control) {
         const file = source.input.files[0];

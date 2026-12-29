@@ -12,6 +12,7 @@ legend { padding: 0 0 .4rem; font-weight: bold; }
 .row small, #backup-note, footer { font-size: .875rem; color: #555; }
 .row small { display: block; }
 .row .error { grid-column: 2 / -1; color: #9c2013; }
+#shortcut-help { grid-column: 1 / -1; }
 .backup-toggle { display: flex; align-items: center; gap: .5rem; min-height: 2.75rem; border-top: 1px solid #ddd; cursor: pointer; }
 .backup-toggle input { margin: 0; cursor: inherit; }
 button, input { font: inherit; }
