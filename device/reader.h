@@ -45,8 +45,24 @@ static int scan(const struct chip *chip, u32 index) {
     return OK;
 }
 
+static enum boot readback_kind(const struct chip *chip) {
+    u8 digest[32];
+    block_digest(READBACK, digest);
+    return boot_kind(chip, digest);
+}
+
 static int reader(const struct chip *chip, u32 request) {
-    if (M->command == REBOOT) return request == M->flag && M->flag != ERASED ? reboot() : CHANGED;
+    if (M->command == REBOOT) {
+        if (request != M->flag || M->flag == ERASED) return CHANGED;
+        /* A December SPL can be inspected for repair on E5B2, never booted. */
+        if (chip->id == DISC_JULY_ONLY_ID) {
+            int err = read_blocks(chip, 0, 1, READBACK);
+            if (err) return err;
+            if (M->pb) return BOOT_ECC;
+            if (readback_kind(chip) != JULY) return RESCUE_BOOT;
+        }
+        return reboot();
+    }
     if (M->command == SCAN) return scan(chip, request);
     /* Bits 16..23 omit slots, except in the two full physical boot batches. */
     u32 index = request & 0xffff, omit = request >> 16;
@@ -56,7 +72,10 @@ static int reader(const struct chip *chip, u32 request) {
     if (index >= BOOT_INDEX && index < MAIN_INDEX) {
         if (omit) return BAD_REQUEST;
         int err = read_blocks(chip, block, READ_BATCH, READBACK);
-        return !err && M->pb ? BOOT_ECC : err;
+        if (err) return err;
+        if (M->pb) return BOOT_ECC;
+        if (!block && readback_kind(chip) == UNRECOGNIZED) return LAYOUT;
+        return OK;
     }
     u32 mask = 0, fixes = 0, n = 0;
     for (u32 i = 0; i < READ_BATCH; ++i) {

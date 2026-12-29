@@ -3,7 +3,8 @@
 import {sha256} from '@noble/hashes/sha2.js';
 import {bytesToHex} from '@noble/hashes/utils.js';
 import {BASE, ENTRY, READBACK, READ_RESCUE, REBOOT_RESCUE, SCAN_RESCUE, WRITE_RESCUE} from './usb.mjs';
-import {BLOCK, BATCH, BOOT, MAIN, SLOTS, GROUP_END, NAND_IDS} from './disc.mjs';
+import {BLOCK, BATCH, BOOT, MAIN, SLOTS, GROUP_END, NAND_IDS, JULY_ONLY_ID, splProfile} from './disc.mjs';
+import {INTERRUPTED} from './interrupted.mjs';
 import {digest, equal, kernelSize, validateImage} from './image.mjs';
 import {ubiBlock} from './ubi.mjs';
 import {patchSpl} from './selector.mjs';
@@ -20,22 +21,8 @@ const FACTORY_KERNELS = {
 };
 const BLANK = new Uint8Array(BLOCK).fill(255);
 
-// A torn SPL is *not* usable identity on its own. Only factory rescue may
-// recognize either approved sequential prefix, with a full stock kernel below.
-function interrupted(first, stock, expectedCustom) {
-    let used = first.length;
-    while (used && first[used - 1] === 255) --used;
-    const end = Math.ceil(used / 2048) * 2048;
-    if (end > 0x5800) return false;
-    const prefix = first.subarray(0, end);
-    if (equal(prefix, stock.subarray(0, end))) return true;
-    if (end <= 0x2940) {
-        const header = stock.slice(0, end);
-        header[9] = 0x20;
-        header[15] = 0x24;
-        return equal(prefix, header);
-    }
-    return bytesToHex(sha256.create().update(prefix).update(stock.subarray(end)).digest()) === expectedCustom;
+function bootDetail(chip, identity) {
+    return `NAND ${chip.toString(16).padStart(4, '0')} · SPL SHA-256 ${identity}`;
 }
 
 // Always restart the good-block stream at a partition boundary. The marker
@@ -111,7 +98,7 @@ export class Session {
         const result = await this.#rom.step(command, index, this.#chip);
         if (!this.#chip) {
             if (command !== READ_RESCUE || index !== BOOT) throw new Error('Missing boot identity');
-            if (!NAND_IDS.includes(result.chip)) throw new Error('NAND not supported by the factory SPL');
+            if (!NAND_IDS.includes(result.chip)) throw new Error(`NAND ${result.chip.toString(16)} not supported by the factory SPL`);
             this.#chip = result.chip;
             this.#flag = result.flag;
         }
@@ -160,14 +147,16 @@ export class Session {
 
     async #boot(save = false) {
         const hash = sha256.create();
-        let first;
+        let first, erasedTail = true;
         const blocks = this.#blocks(BOOT_POSITIONS);
         for await (const [i, block] of save ? this.#backup.capture('spl', BOOT_POSITIONS, blocks) : blocks) {
             if (!i) first = block;
-            else if (!equal(block, BLANK)) throw new Error('Unexpected data after the SPL');
+            else if (!equal(block, BLANK)) erasedTail = false;
             hash.update(block);
         }
-        return {first, identity: bytesToHex(hash.digest())};
+        const identity = bytesToHex(hash.digest());
+        if (!erasedTail) throw new Error(`Unexpected data after the SPL. ${bootDetail(this.#chip, identity)}`);
+        return {first, identity};
     }
 
     async #matchKernel(key) {
@@ -199,35 +188,50 @@ export class Session {
     }
 
     async #identify() {
-        const {stock, custom, images, request} = this.#kit;
+        const {splProfiles, images, request} = this.#kit;
+        const [dec, jul] = splProfiles;
         this.#progress('identify', 'Identifying the Disc. No NAND writes.');
         await this.#rom.bootstrap(this.#kit.programs.ddr);
         const {first, identity} = await this.#boot(this.#backup && request.targets.includes('spl'));
         this.#bootHash = sha256(first);
+        const detail = bootDetail(this.#chip, identity);
+        const installed = splProfile(identity, splProfiles);
+        const target = request.selector ? installed?.custom : request.files.spl?.sha256;
+        const repairFirst = this.#chip === JULY_ONLY_ID && installed === dec;
         let state;
-        if (identity === stock) state = 'factory';
-        else if (identity === custom) state = 'custom';
-        else if (request.files.spl?.sha256 === stock && interrupted(first, images.spl, custom)) {
+        if (installed) {
+            state = `${installed.date} ${identity === installed.stock ? 'factory' : 'custom'}`;
+            if (repairFirst && (target !== jul.stock || this.#flag === 4))
+                throw new Error(`December SPL on E5B2 requires a July factory SPL upgrade and a valid boot selector. ${detail}`);
+            if (installed === jul && splProfile(target, splProfiles) === dec)
+                throw new Error(`Cannot downgrade the July SPL to December. ${detail}`);
+        } else {
+            // Only exact, whole physical block prefixes (including all-erased)
+            // qualify. The second anchor must be an entire known stock kernel.
+            if (!INTERRUPTED.includes(bytesToHex(this.#bootHash)))
+                throw new Error(`Unknown SPL or partition table. ${detail}`);
+            if (target !== jul.stock)
+                throw new Error(`Interrupted SPL. Use stock rescue with the July factory SPL. ${detail}`);
             if (!await this.#matchKernel('mainKernel') && !await this.#matchKernel('recoveryKernel'))
-                throw new Error('Interrupted SPL without a matching stock kernel');
+                throw new Error(`Interrupted SPL without a matching stock kernel. ${detail}`);
             state = 'interrupted';
-        } else throw new Error('Unknown or incomplete SPL or partition table. Use stock rescue for an interrupted SPL.');
+        }
         this.#summary.push(`NAND ${this.#chip.toString(16).padStart(4, '0')} · initial SPL: ${state} · next boot: ${FLAGS[this.#flag]}`);
         if (this.#flag === 4 && !images.ota) throw new Error('Erased boot selector: an explicit OTA repair is required');
         if (this.#flag === 2 && !images.ota) {
             if (!request.rescue) throw new Error('Recovery is pending. Resolve the pending update before installing firmware.');
             this.#summary.push('Warning: Recovery is pending. The stock updater may run on reboot.');
         }
-        if (request.selector && identity === stock) {
+        if (request.selector && identity === installed.stock) {
             this.#progress('patch', 'Preparing the custom SPL in your browser.');
             // #boot checked every remaining physical block against erased bytes.
             const bytes = new Uint8Array(BOOT_POSITIONS.length * BLOCK);
             bytes.set(first);
             bytes.fill(255, BLOCK);
-            images.spl = patchSpl(bytes, request.selector);
-            this.#originals.spl = {bytes, sha256: stock};
+            images.spl = patchSpl(bytes, request.selector).bytes;
+            this.#originals.spl = {bytes, sha256: identity};
         }
-        return Boolean(images.spl && request.files.spl.sha256 !== identity);
+        return {identity, target, repairFirst};
     }
 
     async #retained(key, map) {
@@ -403,11 +407,31 @@ export class Session {
         await this.#scan(group);
     }
 
+    async #verifyBoot(expected) {
+        this.#progress('verify', 'Verifying the SPL. Keep USB connected.');
+        if ((await this.#boot()).identity !== expected) throw new Error('SPL changed during flashing');
+    }
+
+    async #programSpl(target) {
+        this.#progress('write', 'Writing the SPL. Keep USB connected.');
+        const spl = this.#kit.images.spl.subarray(0, BLOCK);
+        const after = sha256(spl);
+        await this.#write('spl', BOOT, spl, this.#bootHash, after);
+        if ((await this.#boot()).identity !== target) throw new Error('Independent SPL readback failed');
+        this.#bootHash = after;
+    }
+
     async run() {
         if (this.#started) throw new Error('Flash session already used');
         this.#started = true;
-        const changeSpl = await this.#identify();
+        const {identity, target, repairFirst} = await this.#identify();
         await this.#preflight();
+        // E5B2 cannot boot December. Only the July stock writer is eligible
+        // until its full readback establishes a new identity for other writes.
+        if (repairFirst) {
+            await this.#verifyBoot(identity);
+            await this.#programSpl(target);
+        }
         const ota = this.#parts.find(part => part.key === 'ota');
         // If the selector is erased it is the only permitted first operation.
         // Otherwise do not switch boot destination before both slots verify.
@@ -423,14 +447,9 @@ export class Session {
             if (part.image) this.#summary.push(`${SLOTS[part.key].label}: ${part.changes.length} blocks written, SHA-256 verified.`);
         }
         for (const group of this.#maps.keys()) await this.#scan(group);
-        this.#progress('verify', 'Verifying the SPL. Keep USB connected.');
-        if (!equal(sha256((await this.#boot()).first), this.#bootHash)) throw new Error('SPL changed during flashing');
-        if (changeSpl) {
-            this.#progress('write', 'Writing the SPL. Keep USB connected.');
-            const spl = this.#kit.images.spl.subarray(0, BLOCK);
-            await this.#write('spl', BOOT, spl, this.#bootHash, sha256(spl));
-            if ((await this.#boot()).identity !== this.#kit.request.files.spl.sha256) throw new Error('Independent SPL readback failed');
-        }
+        const expected = repairFirst ? target : identity;
+        await this.#verifyBoot(expected);
+        if (target && target !== expected) await this.#programSpl(target);
         this.verified = true;
         this.#report(this.#summary.join('\n'));
         const reboot = this.#kit.request.reboot;

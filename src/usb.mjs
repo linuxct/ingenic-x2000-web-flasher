@@ -75,7 +75,6 @@ function reply(bytes, args) {
     if (erased !== Number(command === WRITE_RESCUE)) fail('Invalid erase acknowledgement');
     if (!FLAGS[flag] || (flag === 4 && command === WRITE_RESCUE && index !== 1368)) fail('Invalid flag reply');
     if (((held | bouncing) & ~KEYS) || (held & bouncing)) fail('Invalid button state');
-    if (chip === 0xe5b2) fail('E5B2 is not supported by the factory SPL');
     if (!isChip(chip) || (expected && chip !== expected)) fail('Unexpected NAND ID');
     // pb is the ECC block mask, pe the count across up to two physical reads.
     if (command === REBOOT_RESCUE) {

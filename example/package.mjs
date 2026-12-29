@@ -2,7 +2,7 @@
 import {copyFile, lstat, mkdir, readFile, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {SLOTS, STOCK, CUSTOM} from '../src/disc.mjs';
+import {SLOTS, splProfile} from '../src/disc.mjs';
 import {validateImage, digest} from '../src/image.mjs';
 import {validateUbi} from '../src/ubi.mjs';
 
@@ -31,7 +31,8 @@ for (const [key, bytes] of entries) {
     const file = `${sha256}.bin`;
     await writeFile(join(out, file), bytes);
     images[key] = {url: `./${file}`, size: bytes.length, sha256};
-    console.log(`${key}: ${sha256 === STOCK ? 'Factory SPL' : sha256 === CUSTOM ? 'Custom SPL' : sha256}`);
+    const profile = key === 'spl' && splProfile(sha256);
+    console.log(`${key}: ${profile ? `${sha256 === profile.stock ? 'Factory' : 'Custom'} SPL ${profile.date}` : sha256}`);
 }
 await writeFile(join(out, 'images.mjs'), `export const images = ${JSON.stringify(images, null, 2)};\n`);
 for (const name of ['index.mjs', 'SHA256SUMS', 'LICENSE', 'noble-LICENSE', 'discfw-LICENSE', 'diskOS-LICENSE'])

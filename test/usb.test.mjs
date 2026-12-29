@@ -155,7 +155,7 @@ test('only the first aligned boot read may use wildcard ID', async t => {
         [SCAN_RESCUE, 264, CHIP], [SCAN_RESCUE, 0, 0], [SCAN_RESCUE, 288, CHIP],
         [REBOOT_RESCUE, 1, 0], [REBOOT_RESCUE, 0, CHIP], [REBOOT_RESCUE, 4, CHIP],
         [READ_RESCUE, (2 << 16) | 264, CHIP], [READ_RESCUE, 255 << 16, CHIP],
-        [WRITE_RESCUE, 2, 0xffff], [WRITE_RESCUE, 344, 0xe5b2], [WRITE_RESCUE, 344, 0x1234],
+        [WRITE_RESCUE, 2, 0xffff], [WRITE_RESCUE, 344, 0xe5b3], [WRITE_RESCUE, 344, 0x1234],
         [READ_RESCUE, 8, 65536], [1, 0, CHIP]]) {
         const rom = await WebRom.open();
         await assert.rejects(rom.step(...args), /NAND ID|request/);
@@ -174,11 +174,26 @@ test('only the first aligned boot read may use wildcard ID', async t => {
     await rom.close();
 });
 
+test('E5B2 can be identified and remains pinned for subsequent reads', async t => {
+    const {device, tick} = fixture(t);
+    const rom = await WebRom.open();
+    device.probe = view => {
+        respond(view);
+        view.setUint32(36, 0xe5b2, true);
+    };
+    for (const [index, chip] of [[264, 0], [272, 0xe5b2]]) {
+        const read = rom.step(READ_RESCUE, index, chip);
+        await tick(120);
+        assert.equal((await read).chip, 0xe5b2);
+    }
+    await rom.close();
+});
+
 for (const [label, offset, value, reason] of [
     ['stale nonce', 4, null, /Stale/], ['wrong index', 12, 41, /Stale/],
     ['bad ECC mask', 20, 2, /ECC/], ['unknown keys', 28, 1, /button/],
     ['changed chip', 36, 0xc892, /NAND ID/], ['invalid flag', 40, 4, /flag/],
-    ['E5B2', 36, 0xe5b2, /E5B2/], ['unknown chip', 36, 0x1234, /NAND ID/],
+    ['changed to E5B2', 36, 0xe5b2, /NAND ID/], ['unknown chip', 36, 0x1234, /NAND ID/],
     ['missing erase', 44, 0, /erase/], ['invalid padding', 63, 1, /decision/],
     ['failed program', 48, 13, /program failed.*erase_attempted=1/],
 ]) test(`uncertain write stops on ${label} without retry`, async t => {

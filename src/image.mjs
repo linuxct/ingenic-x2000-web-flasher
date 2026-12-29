@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {sha256} from '@noble/hashes/sha2.js';
 import {bytesToHex} from '@noble/hashes/utils.js';
-import {BLOCK, SLOTS, STOCK, CUSTOM} from './disc.mjs';
+import {BLOCK, SLOTS, splProfile} from './disc.mjs';
 import {validateRootfs} from './squashfs.mjs';
 
 export const digest = bytes => bytesToHex(sha256(bytes));
@@ -39,8 +39,9 @@ export function kernelSize(bytes) {
 export function validateImage(target, bytes) {
     if (!(bytes instanceof Uint8Array)) throw new TypeError('Expected image bytes');
     if (target === 'spl') {
-        if (bytes.length !== 2 << 20 || ![STOCK, CUSTOM].includes(digest(bytes))) throw new Error('Unsupported DISC SPL');
-        return;
+        const identity = bytes.length === 2 << 20 && digest(bytes);
+        if (!splProfile(identity)) throw new Error('Unsupported DISC SPL');
+        return identity;
     }
     if (!Object.hasOwn(SLOTS, target) || !bytes.length || bytes.length > SLOTS[target].limit)
         throw new Error(`Unknown target or invalid ${target} size`);

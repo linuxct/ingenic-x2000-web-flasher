@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {digest} from './image.mjs';
-import {STOCK, CUSTOM} from './disc.mjs';
+import {SELECTOR_SHA256, SELECTOR_SIZE, splProfile} from './disc.mjs';
 
 // X2000 SPI NAND header (table 40-4). The header CRC covers both other CRCs.
 function crc7(data) {
@@ -16,13 +16,16 @@ function crc7(data) {
 // Only the fully authenticated factory layout has these offsets. Preserve
 // the original for backup and send the writer a finished, verified block.
 export function patchSpl(factory, selector) {
-    if (digest(factory) !== STOCK) throw new Error('Unrecognized factory SPL');
-    if (selector.length !== 0xcc) throw new Error('Incorrect custom SPL patch length');
+    const identity = digest(factory);
+    const profile = splProfile(identity);
+    if (profile?.stock !== identity) throw new Error('Unrecognized factory SPL');
+    if (selector.length !== SELECTOR_SIZE || digest(selector) !== SELECTOR_SHA256)
+        throw new Error('Unknown custom SPL selector patch');
     const result = new Uint8Array(factory);
     result.set(selector, 0x2940);
-    result[9] = crc7(result.subarray(0x800, 0x40e4));
+    result[9] = crc7(result.subarray(0x800, profile.end));
     result[15] = crc7(result.subarray(0, 15));
-    if (result[14] !== crc7(result.subarray(0x100, 0x200)) || digest(result) !== CUSTOM)
+    if (result[14] !== crc7(result.subarray(0x100, 0x200)) || digest(result) !== profile.custom)
         throw new Error('The custom SPL failed verification');
-    return result;
+    return {bytes: result, sha256: profile.custom};
 }

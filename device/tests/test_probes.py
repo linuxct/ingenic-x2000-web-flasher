@@ -4,12 +4,23 @@ import os
 from pathlib import Path
 import unittest
 
-from interrupted import CUSTOM, STOCK
+from interrupted import DEC, JUL, blocks
 from model import (ANCHOR, BLANK, BLOCK, Board, ECC, EMPTY_PAGE, MAIN, MAIL, NAMES, OTA,
                    PAGE, READ, READBACK, REBOOT, RECOVERY, SCAN, TARGET, WRITE, digest, record)
 
 ROOT = RECOVERY + 64 * 64
-STOCK_BLOCK = bytes.fromhex('fe425319de192ce1bbefe1065e419ad7fb054343d48e98db7bdfac9d98d93123')
+DEC_STOCK = bytes.fromhex('fe425319de192ce1bbefe1065e419ad7fb054343d48e98db7bdfac9d98d93123')
+DEC_CUSTOM = bytes.fromhex('932d6712987c736eaf49dec096785cf8bbde138bbf99668cb4ec6aa449d91237')
+JUL_STOCK = bytes.fromhex('4e39b12b5f6162194bf68b3e443ac2e89db527a916d5c1f9667874dc87ff29f2')
+JUL_CUSTOM = bytes.fromhex('728832ceaa969d1c2ad1cb3c5cc1e9e3ff1efe08c30d53086483c08e55050a6b')
+SOURCES = (DEC_STOCK, DEC_CUSTOM, JUL_STOCK, JUL_CUSTOM)
+TRANSITIONS = {
+    DEC_STOCK: (DEC_CUSTOM, JUL_STOCK, JUL_CUSTOM),
+    DEC_CUSTOM: (DEC_STOCK, JUL_STOCK, JUL_CUSTOM),
+    JUL_STOCK: (JUL_CUSTOM,),
+    JUL_CUSTOM: (JUL_STOCK,),
+    digest(BLANK): (JUL_STOCK,),
+}
 SCOPES = {'recoveryKernel': (0, 63), 'recovery': (64, 263), 'stockSpl': (264, 264),
           'customSpl': (264, 264), 'mainKernel': (280, 343), 'mainos': (344, 1367),
           'ota': (1368, 1368), 'mac': (1376, 1383), 'userdata': (1384, 2047)}
@@ -17,6 +28,21 @@ SCOPES = {'recoveryKernel': (0, 63), 'recovery': (64, 263), 'stockSpl': (264, 26
 
 def selector(flag):
     return record(flag) + BLANK[PAGE:]
+
+
+def put_boot(board, block):
+    for p in range(64):
+        board.pages[p] = block[p * PAGE:(p + 1) * PAGE]
+
+
+def propose(board, index, source, after):
+    # Untrusted approvals can name any digest, including a real boot image
+    # not present in the model. The probe must still check physical NAND.
+    board.approve(index, after=after)
+    board.uc.mem_write(MAIL + 64 + 76, source)
+    if index == 264:
+        board.uc.mem_write(MAIL + 64 + 12, source)
+    return board.step(WRITE, index)
 
 
 class Probes(unittest.TestCase):
@@ -212,15 +238,16 @@ class Probes(unittest.TestCase):
             self.no_unlock(b)
 
     def test_unsupported_and_changed_chip(self):
-        for chip in (0, 0xffff, 0x1234, 0xe5b2):
+        for chip in (0, 0xffff, 0x1234):
             for probe in ('reader', *SCOPES):
                 b = Board(probe, chip)
                 reply = b.step(READ, 264) if probe == 'reader' else b.write(SCOPES[probe][0])
                 self.assertEqual((reply.error, reply.erased), (3, 0))
                 self.no_unlock(b)
         b = Board('recovery')
-        b.addressed_id = 0xe5b2  # A second RDID could otherwise return an allowed part.
-        self.assertEqual(b.write(64).error, 3)
+        b.addressed_id = 0xe5b2  # Never try a different ID after identifying this part.
+        reply = b.write(64)
+        self.assertEqual((reply.chip, reply.error, b.commands.count(0x9f)), (0xe5b2, 1, 1))
         b.addressed_id = None
         for chip in (0, 0xc222, 0xe5b2):
             b.approve(64)
@@ -288,21 +315,59 @@ class Probes(unittest.TestCase):
         self.assertEqual(b.write(1).error, 0)
         self.assertEqual(b.changes, [(0xd8, RECOVERY + 64), (0x10, RECOVERY + 64)])
 
-    def test_spl_is_stock_only_and_tail_must_be_erased(self):
-        b = Board('stockSpl')
-        self.assertEqual(b.write(264).error, 31)
-        self.assertEqual(b.write(264, before=TARGET, after=STOCK_BLOCK).error, 31)
-        b.pages[MAIN - 1] = bytes(PAGE)
-        self.assertEqual(b.write(264, after=STOCK_BLOCK).error, 31)
-        del b.pages[MAIN - 1]
-        self.assertEqual(b.write(264, after=STOCK_BLOCK).error, 30)
+    def test_reader_rejects_unknown_layout_and_unbootable_e5b2(self):
+        b = Board(chip=0xe5b2)
+        self.assertEqual(b.step(READ, 264, 0).error, 0)  # erased; repair is possible
+        self.assertEqual(b.step(REBOOT, 1).error, 31)
+        self.assertFalse(b.watchdog)
+        b.pages[11] = bytes(PAGE)
+        self.assertEqual(b.step(READ, 264, 0).error, 7)
         self.no_unlock(b)
 
-    def test_custom_spl_requires_known_stock_not_an_interrupted_source(self):
-        b = Board('customSpl')
-        custom = bytes.fromhex('932d6712987c736eaf49dec096785cf8bbde138bbf99668cb4ec6aa449d91237')
+    def test_proposed_spl_transitions_without_private_images(self):
+        # A bad physical marker distinguishes a policy-eligible proposal
+        # (which must then fail NAND validation) from an ineligible one.
+        for chip in (0xc892, 0xe5b2):
+            for name, targets in (('stockSpl', (DEC_STOCK, JUL_STOCK)),
+                                  ('customSpl', (DEC_CUSTOM, JUL_CUSTOM))):
+                b = Board(name, chip)
+                b.markers[0] = 0
+                for source, allowed in TRANSITIONS.items():
+                    if chip == 0xe5b2 and source in (DEC_STOCK, DEC_CUSTOM):
+                        allowed = (JUL_STOCK,)
+                    for target in SOURCES:
+                        with self.subTest(chip=chip, probe=name, source=source.hex(), target=target.hex()):
+                            error = 30 if source == target else 6 if target in allowed and target in targets else 31
+                            self.assertEqual(propose(b, 264, source, target).error, error)
+                self.no_unlock(b)
+
+    def test_ordinary_writers_require_chip_compatible_boot(self):
+        for name, (index, _) in SCOPES.items():
+            if index == 264:
+                continue
+            b = Board(name, 0xe5b2)
+            b.markers[0] = 0
+            for source in SOURCES:
+                with self.subTest(probe=name, source=source.hex()):
+                    error = 31 if source in (DEC_STOCK, DEC_CUSTOM) else 6
+                    self.assertEqual(propose(b, index, source, digest(TARGET)).error, error)
+            self.no_unlock(b)
+
+    def test_torn_spl_is_july_stock_only_and_tail_must_be_erased(self):
+        b = Board('stockSpl')
         self.assertEqual(b.write(264).error, 31)
-        self.assertEqual(b.write(264, after=custom).error, 31)
+        self.assertEqual(b.write(264, after=DEC_STOCK).error, 31)
+        self.assertEqual(b.write(264, before=TARGET, after=JUL_STOCK).error, 31)
+        self.assertEqual(propose(b, 264, DEC_CUSTOM, DEC_STOCK).error, 31)
+        b.pages[MAIN - 1] = bytes(PAGE)
+        self.assertEqual(b.write(264, after=JUL_STOCK).error, 31)
+        del b.pages[MAIN - 1]
+        self.assertEqual(b.write(264, after=JUL_STOCK, slot=0).error, 32)
+        self.assertEqual(b.write(264, after=JUL_STOCK).error, 30)
+        self.no_unlock(b)
+        b = Board('customSpl')
+        for target in (digest(TARGET), DEC_CUSTOM, JUL_CUSTOM):
+            self.assertEqual(b.write(264, after=target).error, 31)
         self.no_unlock(b)
 
     def test_corrected_data_drift_and_confirmed_readback(self):
@@ -351,27 +416,58 @@ class Probes(unittest.TestCase):
             self.assertEqual(b.changes, [(0xd8, ROOT)])
             self.assertEqual(b.features[0xa0], 0x38)
 
-    @unittest.skipUnless(os.environ.get('SPL_STOCK') and os.environ.get('SPL_SELECTOR'),
-                         'optional verified FiiO 2.73 mtd0 and SDCR selector')
-    def test_real_custom_spl_only_from_stock(self):
-        stock = Path(os.environ['SPL_STOCK']).read_bytes()
-        self.assertEqual(digest(stock).hex(), STOCK)
-        image = bytearray(stock)
-        image[0x2940:0x2a0c] = Path(os.environ['SPL_SELECTOR']).read_bytes()
-        image[9], image[15] = 0x20, 0x24
-        self.assertEqual(digest(image).hex(), CUSTOM)
-        b = Board('customSpl')
-        for p in range(64):
-            b.pages[p] = stock[p * PAGE:(p + 1) * PAGE]
-        reply = b.write(264, before=stock[:BLOCK], boot=stock[:BLOCK], data=bytes(image[:BLOCK]))
-        self.assertEqual((reply.error, reply.erased), (0, 1))
-        self.assertEqual([p for cmd, p in b.changes if cmd == 0xd8], [0])
-        self.assertEqual(b.uc.mem_read(READBACK, BLOCK), image[:BLOCK])
+    @unittest.skipUnless(all(os.environ.get(k) for k in ('SPL_STOCK_DEC', 'SPL_STOCK', 'SPL_SELECTOR')),
+                         'optional December and July mtd0 images and SDCR selector')
+    def test_real_boot_transitions_and_interrupted_prefixes(self):
+        patch = Path(os.environ['SPL_SELECTOR']).read_bytes()
+        images = (*blocks(Path(os.environ['SPL_STOCK_DEC']).read_bytes(), patch, DEC),
+                  *blocks(Path(os.environ['SPL_STOCK']).read_bytes(), patch, JUL))
+        self.assertEqual(tuple(map(digest, images)), SOURCES)
+        for source, original in zip(SOURCES, images):
+            for target, incoming in zip(SOURCES, images):
+                if source == target:
+                    continue
+                with self.subTest(source=source.hex(), target=target.hex()):
+                    name = 'stockSpl' if target in (DEC_STOCK, JUL_STOCK) else 'customSpl'
+                    b = Board(name)
+                    put_boot(b, original)
+                    reply = b.write(264, before=original, boot=original, data=incoming)
+                    if target in TRANSITIONS[source]:
+                        self.assertEqual((reply.error, reply.erased), (0, 1))
+                        self.assertEqual([p for cmd, p in b.changes if cmd == 0xd8], [0])
+                        self.assertEqual(b.uc.mem_read(READBACK, BLOCK), incoming)
+                    else:
+                        self.assertEqual(reply.error, 31)
+                        self.no_unlock(b)
 
-    @unittest.skipUnless(os.environ.get('SPL_STOCK'), 'optional verified FiiO 2.73 mtd0')
+            b = Board(chip=0xe5b2)
+            put_boot(b, original)
+            self.assertEqual(b.step(READ, 264, 0).error, 0)
+            december = source in (DEC_STOCK, DEC_CUSTOM)
+            self.assertEqual(b.step(REBOOT, 1).error, 31 if december else 0)
+            self.assertEqual(bool(b.watchdog), not december)
+            b = Board('recovery', 0xe5b2)
+            put_boot(b, original)
+            self.assertEqual(b.write(64, boot=original).error, 31 if december else 0)
+            if december:
+                self.no_unlock(b)
+                b = Board('stockSpl', 0xe5b2)
+                put_boot(b, original)
+                self.assertEqual(b.write(264, before=original, boot=original, data=images[2]).error, 0)
+
+            torn = original[:0x5800] + BLANK[0x5800:]
+            b = Board('stockSpl', 0xe5b2)
+            put_boot(b, torn)
+            self.assertEqual(b.write(264, before=torn, boot=torn, data=images[0]).error, 31)
+            self.assertEqual(b.write(264, before=torn, boot=torn, data=images[2], slot=0).error, 32)
+            self.no_unlock(b)
+            self.assertEqual(b.write(264, before=torn, boot=torn, data=images[2]).error, 0)
+            self.assertEqual(b.uc.mem_read(READBACK, BLOCK), images[2])
+
+    @unittest.skipUnless(os.environ.get('SPL_STOCK'), 'optional verified July mtd0')
     def test_real_stock_restore_and_no_boot_retry(self):
         image = Path(os.environ['SPL_STOCK']).read_bytes()
-        self.assertEqual(digest(image).hex(), STOCK)
+        self.assertEqual(digest(image).hex(), JUL[0])
         for failure, error in (('erase', 12), ('', 0)):
             b = Board('stockSpl')
             b.failure = failure

@@ -25,6 +25,28 @@ flashButton.onclick = () => job.flash({onProgress: console.log});
 
 `manifest.json` records SHA-256, byte length and partition-relative physical block numbers. Dumps contain all good blocks in order, without spare bytes. Keep them private. The demo reads the payload from its `mainos.mtd`, `recovery.mtd` and kernel dumps and validates it like any other image. Fixed partitions still require supported contents. **A live userdata dump is for data recovery, not a fresh UBI image.**
 
+## SPL compatibility
+
+A MainOS-only install checks the installed SPL but **never writes it**. The flasher recognizes these complete 2 MiB images by SHA-256, independently of the selected firmware. Hashes below are abbreviated.
+
+| FiiO SPL build | Stock | SDCR patched | Compatible DISC NAND |
+| --- | --- | --- | --- |
+| 2025-12-19 | `55653576e5fc` | `89b8c943b1ea` | 20 of 21, excluding `E5B2` |
+| 2026-07-24 | `3a3c248bacb6` | `eaff1050385e` | All 21, including `E5B2` |
+
+You can patch or unpatch the same revision, or upgrade December to July. **July to December is blocked**, even when restoring a backup. Stock rescue uses only July stock. An unknown image isn't evidence of an interrupted write.
+
+To apply the SDCR shortcut in the browser, pass an original SPL and the [SDCR release](https://github.com/linuxct/snowsky-disc-custom-recovery/releases/latest) `custom-spl-patch.bin` as separate files:
+
+```js
+const spl = await imageFromFile('spl', stockFile, {selector: patchFile});
+const job = createFlasher({images: {spl}});
+```
+
+The 204-byte selector is shared. The host updates the CRCs for that exact build and verifies the whole result. Never flash the patch as an image.
+
+Thanks to [@cozycircuit-design](https://github.com/cozycircuit-design) for the July backup in [issue #1](https://github.com/linuxct/ingenic-x2000-web-flasher/issues/1). Seeing the same unknown SPL error? Please [open an issue](https://github.com/linuxct/ingenic-x2000-web-flasher/issues/new) with the error and, if you can share it, **only the original bootloader backup** from `backup/SPL/` and its `.sha256.txt`. Never upload userdata, calibration data or a full NAND dump.
+
 ## Add it to a site
 
 Download the `ingenic-x2000-web-flasher` artifact from a [successful build](https://github.com/linuxct/ingenic-x2000-web-flasher/actions), or [build it](#build). Host `index.mjs`, the licenses and your images on your own HTTPS origin. No server API, runtime CDN or browser extension is needed.
@@ -102,9 +124,9 @@ The last command generates a standalone website in a new directory. Pass multipl
 
 ## Safety limits
 
-- Supports the [20 reviewed NAND profiles](device/nand_profiles.h) shared by the factory SPL and kernel. Unknown chips and `e5b2` are refused. No configuration can supply alternate drivers, override the layout or disable readback.
+- Supports the [21 reviewed 256 MiB NAND profiles](device/nand_profiles.h) with a [compatible SPL](#spl-compatibility). Unknown chips are refused. No configuration can supply alternate drivers, override the layout or disable readback.
 - All selected images are staged privately and verified before bootstrapping. The flasher pre-reads all required blocks before erasing. It skips confirmed first-page bad markers separately per stream, requires consistent corrected reads, and stops on uncorrectable source data, unstable markers, a changed map or insufficient space. It never relocates SPL, OTA or calibration.
-- Dedicated RAM programs recheck the chip, selector, boot identity, hashes and target boundaries. Only confirmed erase/program/verification failures on the just-written stream block permit up to three whole-block attempts. No replay on USB loss. Every changed block gets immediate readback, followed by a separate complete comparison and SHA-256 verification. The SPL is last. A torn known SPL also requires a complete matching stock kernel. The selector is preserved unless explicitly selected.
+- Dedicated RAM programs recheck the chip, selector, boot identity, hashes and target boundaries. Only confirmed erase/program/verification failures on the just-written stream block permit up to three whole-block attempts. No replay on USB loss. Every changed block gets immediate readback, followed by a separate complete comparison and SHA-256 verification. A torn known SPL also requires a complete matching stock kernel. The OTA selector is preserved unless explicitly selected.
 - Experimental. A verified transfer is **not** a boot test. There is no atomic rollback. Power loss, hardware faults or incompatible firmware can leave a player unbootable. An unknown layout, damaged identity, or unreadable required page may make recovery impossible with this tool. Host the installer and pinned release metadata on a trusted origin: a site that can replace the JavaScript can replace its checks.
 
 Derived from [SDCR](https://github.com/linuxct/snowsky-disc-custom-recovery/tree/01abf6f78fc13a878989f6d14af6d4a6898c495b). Thanks to Oleg Antonyan for [discfw's NAND work and safety guidance](https://github.com/olegantonyan/discfw/blob/master/docs/HARDWARE.md#flash), and to [diskOS](https://github.com/b0hemia/diskos) for the DDR stage. [AGPL-3.0](LICENSE); the RAM code uses GPL-3.0-or-later. Distribute corresponding source and included third-party notices. No FiiO firmware is included.

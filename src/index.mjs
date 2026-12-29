@@ -2,11 +2,12 @@
 import {fields, plan, prepare, recoveryPlan} from './plan.mjs';
 import {WebRom} from './usb.mjs';
 import {Session} from './session.mjs';
-import {BLOCK, SLOTS} from './disc.mjs';
+import {BLOCK, SLOTS, SELECTOR_SIZE, splProfile} from './disc.mjs';
+import {patchSpl} from './selector.mjs';
 import {digest, kernelSize, validateImage} from './image.mjs';
 import {validateUbi} from './ubi.mjs';
 
-const {drivers, profiles, recovery} = DISC_BUILD;
+const {drivers, profiles, recovery, selector} = DISC_BUILD;
 let busy = false;
 export function isSupported() {
     return typeof window !== 'undefined' && window.isSecureContext && window.top === window &&
@@ -79,11 +80,23 @@ function installer(request) {
     });
 }
 
+export function splInfo(sha256) {
+    const profile = splProfile(sha256);
+    if (profile) return {date: profile.date, custom: sha256 === profile.custom};
+}
+
 // Pin a local selection before the flash click. prepare() rereads that File
 // and checks the pin again before any NAND access. A local hash detects
 // changes; it cannot tell the user who published the file.
-export async function imageFromFile(key, file) {
+export async function imageFromFile(key, file, options = {}) {
     if (profiles.length) throw new Error('Local images require the generic build');
+    fields(options, key === 'spl' ? ['selector'] : [], 'local image');
+    let patch;
+    if (Object.hasOwn(options, 'selector')) {
+        patch = options.selector;
+        if (!(patch instanceof File) || patch.size !== SELECTOR_SIZE)
+            throw new Error(`Choose the ${SELECTOR_SIZE}-byte SDCR selector file`);
+    }
     if (key !== 'spl' && !Object.hasOwn(SLOTS, key)) throw new Error('Unknown DISC partition');
     const slot = SLOTS[key];
     const limit = key === 'spl' ? 2 << 20 : slot.limit;
@@ -99,6 +112,12 @@ export async function imageFromFile(key, file) {
     }
     if (file.size > limit) throw new Error(`Image exceeds ${limit >> 20} MiB`);
     const bytes = new Uint8Array(await Blob.prototype.arrayBuffer.call(file));
+    if (patch) {
+        const result = patchSpl(bytes, new Uint8Array(await Blob.prototype.arrayBuffer.call(patch)));
+        const output = new File([result.bytes], `sdcr-${splProfile(result.sha256).date}.bin`);
+        return {file: output, size: output.size, sha256: result.sha256};
+    }
+    if (key === 'spl') return {file, size: file.size, sha256: validateImage(key, bytes)};
     if (key === 'userdata') validateUbi(bytes);
     else validateImage(key, bytes);
     return {file, size: file.size, sha256: digest(bytes)};
@@ -116,5 +135,5 @@ export function createStockRescue(options) {
 
 export function createRecoveryInstall(options) {
     if (!recovery) throw new Error('This build has no Recovery installation profiles');
-    return installer(recoveryPlan(options, profiles));
+    return installer(recoveryPlan(options, profiles, selector));
 }

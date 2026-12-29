@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import {createFlasher, imageFromFile, isSupported} from './index.mjs';
+import {createFlasher, imageFromFile, isSupported, splInfo} from './index.mjs';
 
 // A file selects its partition. No default images, raw offsets or server uploads.
 const partitions = {
@@ -36,7 +36,14 @@ function update() {
     note.textContent = folder.disabled ? 'Folder backups require desktop Chrome.' :
         'A new folder will contain verified copies of the selected partitions. Keep it private.';
     const warnings = [];
-    if (selected.has('spl')) warnings.push('Interrupting a bootloader write can prevent startup.');
+    if (selected.has('spl')) {
+        const spl = splInfo(selected.get('spl').image?.sha256);
+        if (spl) {
+            const date = `${spl.date.slice(0, 4)}-${spl.date.slice(4, 6)}-${spl.date.slice(6)}`;
+            warnings.push(`Bootloader: ${spl.custom ? 'SDCR' : 'FiiO stock'} ${date}.`);
+        }
+        warnings.push('Interrupting a bootloader write can prevent startup.');
+    }
     if (selected.has('userdata')) warnings.push('All internal userdata will be replaced.' +
         (backupDirectory ? ' A live userdata dump is not a flashable UBI image.' : ''));
     field('warnings').textContent = warnings.join('\n');
@@ -72,7 +79,7 @@ function update() {
     }
 }
 
-for (const [key, [name, format]] of Object.entries(partitions)) {
+function fileRow(key, name, format, change) {
     const row = document.createElement('div');
     row.className = 'row';
     const label = document.createElement('label'), hint = document.createElement('small');
@@ -94,13 +101,31 @@ for (const [key, [name, format]] of Object.entries(partitions)) {
     input.setAttribute('aria-describedby', error.id);
     row.append(label, input, clear, error);
     field('images').append(row);
-    if (key === 'mac') row.after(field('identity'));
-
-    async function change() {
-        const file = input.files[0];
-        clear.hidden = !file;
+    const refresh = () => {
+        clear.hidden = !input.files.length;
         error.hidden = true;
+        error.textContent = '';
         input.removeAttribute('aria-invalid');
+    };
+    const reset = () => { input.value = ''; refresh(); };
+    input.onchange = () => { refresh(); change(); };
+    clear.onclick = () => { reset(); input.focus(); change(); };
+    return {row, input, error, reset};
+}
+
+for (const [key, [name, format]] of Object.entries(partitions)) {
+    const source = fileRow(key, name, format, () => change(source));
+    if (key === 'mac') source.row.after(field('identity'));
+    const patch = key === 'spl' && fileRow('selector', 'Patch SPL', 'Optional SDCR selector', () => change(patch));
+    if (patch) patch.row.hidden = true;
+
+    async function change(control) {
+        const file = source.input.files[0];
+        if (patch && control === source) {
+            patch.reset();
+            patch.row.hidden = true;
+        }
+        const selector = patch && patch.input.files[0];
         if (key === 'mac') current.value = '';
         const entry = {};
         if (file) selected.set(key, entry);
@@ -108,21 +133,21 @@ for (const [key, [name, format]] of Object.entries(partitions)) {
         update();
         if (!file) return;
         try {
-            entry.image = await imageFromFile(key, file);
+            entry.image = await imageFromFile(key, file, selector ? {selector} : undefined);
         } catch (err) {
             entry.error = err.message;
         }
         // A slow file must not re-select a cleared or replaced partition.
         if (selected.get(key) !== entry) return;
         if (entry.error) {
-            error.textContent = entry.error;
-            error.hidden = false;
-            input.setAttribute('aria-invalid', 'true');
+            control.error.textContent = entry.error;
+            control.error.hidden = false;
+            control.input.setAttribute('aria-invalid', 'true');
+        } else if (patch && !selector) {
+            patch.row.hidden = splInfo(entry.image.sha256).custom;
         }
         update();
     }
-    input.onchange = change;
-    clear.onclick = () => { input.value = ''; input.focus(); change(); };
 }
 
 current.oninput = update;

@@ -2,10 +2,11 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {createFlasher, createStockRescue, createRecoveryInstall, imageFromFile} from '../dist/index.mjs';
+import {readFileSync} from 'node:fs';
+import {createFlasher, createStockRescue, createRecoveryInstall, imageFromFile, splInfo} from '../dist/index.mjs';
 import {validateImage, crc32} from '../src/image.mjs';
 import {plan, recoveryPlan} from '../src/plan.mjs';
-import {STOCK} from '../src/disc.mjs';
+import {DEC, JUL} from '../src/disc.mjs';
 import {filesystem} from './filesystem.mjs';
 
 const hex = data => createHash('sha256').update(data).digest('hex');
@@ -28,6 +29,41 @@ test('local selections stay offline and are bound to the chosen partition and ha
     image.file = new File([new Uint8Array(main.length)], 'os.squashfs');
     await assert.rejects(createFlasher({images: {mainos: image}}).verifyFiles(), /SHA-256/);
 });
+
+test('only SPL accepts a selector and a missing patch cannot silently install stock', async () => {
+    const file = new File([main], 'os.squashfs');
+    await assert.rejects(imageFromFile('mainos', file, {selector: file}), /Unexpected/);
+    await assert.rejects(imageFromFile('spl', file, {selector: undefined}), /selector/);
+    assert.equal(splInfo(hex(main)), undefined);
+});
+
+for (const [profile, path] of [[DEC, process.env.SPL_STOCK_DEC], [JUL, process.env.SPL_STOCK]]) {
+    test(`generic plans accept stock or custom ${profile.date} as a pinned whole SPL`, () => {
+        for (const sha256 of [profile.stock, profile.custom]) {
+            const spl = {url: '/boot.bin', size: 2 << 20, sha256};
+            assert.deepEqual(createFlasher({images: {spl}}).targets, ['spl']);
+            assert.deepEqual(splInfo(sha256), {date: profile.date, custom: sha256 === profile.custom});
+            assert.throws(() => createFlasher({images: {spl: {...spl, size: 128 << 10}}}), /Invalid spl/);
+        }
+    });
+    test(`local ${profile.date} factory and selector files produce the pinned SDCR image offline`,
+        {skip: !(path && process.env.SPL_SELECTOR)}, async t => {
+            t.mock.method(globalThis, 'fetch', () => assert.fail('Unexpected network request'));
+            const stock = new File([readFileSync(path)], 'spl.mtd');
+            const patch = readFileSync(process.env.SPL_SELECTOR);
+            const selector = new File([patch], 'selector.bin');
+            const original = await imageFromFile('spl', stock);
+            const spl = await imageFromFile('spl', stock, {selector});
+            assert.equal(original.sha256, profile.stock);
+            assert.equal(spl.sha256, profile.custom);
+            assert.equal(hex(new Uint8Array(await stock.arrayBuffer())), profile.stock);
+            assert.equal((await imageFromFile('spl', spl.file)).sha256, profile.custom);
+            await createFlasher({images: {spl}}).verifyFiles();
+            await assert.rejects(imageFromFile('spl', spl.file, {selector}), /factory SPL/);
+            patch[0]++;
+            await assert.rejects(imageFromFile('spl', stock, {selector: new File([patch], 'bad.bin')}), /selector/);
+        });
+}
 
 test('a logical backup restores the image extent rather than flashing the old partition tail', async () => {
     const dump = new Uint8Array(131072).fill(255);
@@ -86,9 +122,9 @@ test('a normal build cannot opt into the emergency policy or disable verificatio
 
 test('Recovery profile binds both images, forbids extra targets and requires explicit SPL consent', () => {
     const images = {recovery: manifest(), recoveryKernel: {...manifest(), size: 2 << 20}};
-    const profiles = [{...structuredClone(images), selector: btoa('patch'), stock: {}}];
+    const profiles = [{...structuredClone(images), stock: {}}];
     assert.deepEqual(recoveryPlan({images, includeSPL: false}, profiles).targets, ['recovery', 'recoveryKernel']);
-    const patched = recoveryPlan({images, includeSPL: true}, profiles);
+    const patched = recoveryPlan({images, includeSPL: true}, profiles, btoa('patch'));
     assert.deepEqual(patched.targets, ['recovery', 'recoveryKernel', 'spl']);
     assert.equal(patched.files.spl, undefined);
     for (const includeSPL of [undefined, 'true', 1])
@@ -100,7 +136,7 @@ test('Recovery profile binds both images, forbids extra targets and requires exp
 });
 
 test('rejects mixed releases, never implicitly upgrades partial stock rescue to full', () => {
-    const images = {spl: {...manifest(), sha256: STOCK, size: 2 << 20}, recovery: manifest(),
+    const images = {spl: {...manifest(), sha256: JUL.stock, size: 2 << 20}, recovery: manifest(),
         recoveryKernel: {...manifest(), size: 1 << 20}, mainos: manifest(), mainKernel: {...manifest(), size: 1 << 20}};
     const profiles = [structuredClone(images)];
     const partial = plan({images, includeMainOS: false}, profiles);
@@ -108,6 +144,11 @@ test('rejects mixed releases, never implicitly upgrades partial stock rescue to 
     assert.equal(partial.files.mainos, undefined);
     assert.equal(partial.files.mainKernel.sha256, images.mainKernel.sha256);
     assert.throws(() => plan({images}, profiles), /stock rescue profile/);
+    for (const sha256 of [DEC.stock, DEC.custom, JUL.custom]) {
+        const other = {...images, spl: {...images.spl, sha256}};
+        assert.throws(() => plan({images: other, includeMainOS: false}, [other]), /stock rescue profile/);
+    }
+    assert.throws(() => plan({images: {...images, ota: manifest()}, includeMainOS: false}, profiles), /Unexpected/);
     images.recovery.sha256 = '1'.repeat(64);
     assert.throws(() => plan({images, includeMainOS: true}, profiles), /mixed stock/);
 });

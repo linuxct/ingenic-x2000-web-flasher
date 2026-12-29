@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import {BLOCK, SLOTS, STOCK, CUSTOM, DDR, FACTORY_KEYS} from './disc.mjs';
+import {BLOCK, SLOTS, JUL, SPL_PROFILES, splProfile, DDR, FACTORY_KEYS} from './disc.mjs';
 import {digest, validateImage} from './image.mjs';
 import {validateUbi} from './ubi.mjs';
 
@@ -26,7 +26,7 @@ function descriptor(key, item, readOnly) {
     fields(item, ['sha256', 'size', ...allowed], key);
     const {size, sha256} = item;
     if (!sha(sha256) || !Number.isSafeInteger(size) || (key === 'spl' ?
-        size !== 2 << 20 || ![STOCK, CUSTOM].includes(sha256) :
+        size !== 2 << 20 || !splProfile(sha256) :
         size < (key.endsWith('Kernel') ? BLOCK : 96) || size > SLOTS[key].limit ||
         (SLOTS[key].fixed && size !== SLOTS[key].limit) || (key === 'userdata' && size % BLOCK !== 0)))
         throw new Error(`Invalid ${key} size or SHA-256`);
@@ -64,7 +64,7 @@ export function plan(options, profiles) {
         pins[key] = descriptor(key, pin, true);
     }
     if (rescue) {
-        if (typeof includeMainOS !== 'boolean' || !profiles.some(row => FACTORY_KEYS.every(key =>
+        if (files.spl?.sha256 !== JUL.stock || typeof includeMainOS !== 'boolean' || !profiles.some(row => FACTORY_KEYS.every(key =>
             files[key]?.sha256 === row[key].sha256 && files[key].size === row[key].size)))
             throw new Error('Missing or mixed stock rescue profile');
         // MainOS kernel is still read-only identity evidence for a torn SPL.
@@ -78,7 +78,7 @@ export function plan(options, profiles) {
 
 // The entire pair must match one published release. The optional SPL is
 // derived from the verified device read, never accepted as a download here.
-export function recoveryPlan(options, profiles) {
+export function recoveryPlan(options, profiles, selector) {
     fields(options, ['images', 'includeSPL'], 'Recovery plan');
     const {images, includeSPL} = options;
     const keys = ['recovery', 'recoveryKernel'];
@@ -89,7 +89,7 @@ export function recoveryPlan(options, profiles) {
     if (!profile || typeof includeSPL !== 'boolean') throw new Error('Missing or mixed Recovery profile');
     request.stock = profile.stock;
     if (includeSPL) {
-        request.selector = Uint8Array.from(atob(profile.selector), c => c.charCodeAt(0));
+        request.selector = Uint8Array.from(atob(selector), c => c.charCodeAt(0));
         request.targets = Object.freeze([...request.targets, 'spl']);
     }
     return request;
@@ -119,8 +119,10 @@ async function download(url, out, signal) {
 
 export async function prepare(request, drivers, signal, progress) {
     const programs = Object.create(null), images = Object.create(null);
+    const spl = request.files.spl?.sha256;
+    const splWriter = spl && splProfile(spl).stock === spl ? 'stockSpl' : 'customSpl';
     for (const key of ['ddr', 'reader', ...request.targets]) {
-        const driver = drivers[key === 'spl' ? (request.files.spl?.sha256 === STOCK ? 'stockSpl' : 'customSpl') : key];
+        const driver = drivers[key === 'spl' ? splWriter : key];
         const bytes = Uint8Array.from(atob(driver.data), c => c.charCodeAt(0));
         if (digest(bytes) !== driver.sha256 || (key === 'ddr' && driver.sha256 !== DDR))
             throw new Error(`Invalid ${key} RAM program`);
@@ -138,18 +140,15 @@ export async function prepare(request, drivers, signal, progress) {
                 progress('download', 'Verifying firmware', done + i * CHUNK + chunk.length, request.downloadBytes);
             }
         } else if (!file.file) await download(file.url, bytes, signal);
-        if (bytes.length !== file.size || digest(bytes) !== file.sha256) throw new Error(`${key} SHA-256 mismatch`);
+        const hash = key === 'spl' ? validateImage(key, bytes) : digest(bytes);
+        if (bytes.length !== file.size || hash !== file.sha256) throw new Error(`${key} SHA-256 mismatch`);
         if (key === 'userdata') minimumPebs = validateUbi(bytes);
         else if (key === 'ota') otaFlag = validateImage(key, bytes);
-        else validateImage(key, bytes);
+        else if (key !== 'spl') validateImage(key, bytes);
         images[key] = bytes;
         if (!file.file) done += bytes.length;
         progress('download', 'Verifying firmware', done, request.downloadBytes);
     }
-    if (request.selector) {
-        // The output pin belongs to this session only. Never add a downloadable
-        // SPL to the original plan on verifyFiles(), cancellation or retry.
-        request = {...request, files: {...request.files, spl: {size: 2 << 20, sha256: CUSTOM}}};
-    }
-    return {request, programs, images, stock: STOCK, custom: CUSTOM, otaFlag, minimumPebs};
+    // Recovery derives its output pin only after reading the installed SPL.
+    return {request, programs, images, splProfiles: SPL_PROFILES, otaFlag, minimumPebs};
 }

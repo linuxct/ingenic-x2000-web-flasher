@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* SDCR rescue protocol. Each linked binary has one immutable write window.
  * These are logical service indices, never host-specified NAND addresses. */
-#include "sha256.h"
 #define WRITE 0x52534357u
 #define INCOMING ((const u32 *)0xa0600000u)
 _Static_assert(MAIN_START * BLOCK == 0x200000, "boot staging ends at INCOMING");
@@ -40,11 +39,8 @@ struct approval {
 _Static_assert(sizeof(struct approval) == 144, "rescue approval layout");
 
 static int matches(const u32 *data, const u8 *expected) {
-    struct sha256 ctx;
     u8 digest[32];
-    sha256_init(&ctx);
-    sha256_update(&ctx, data, BLOCK);
-    sha256_final(&ctx, digest);
+    block_digest(data, digest);
     return same(digest, expected, sizeof digest);
 }
 
@@ -63,7 +59,49 @@ static int read_matching(const struct chip *chip, u32 block, const u8 *digest, i
     return matches(READBACK, digest) ? OK : mismatch;
 }
 
-#include "boot-block.h"
+static int boot_identity(const struct chip *chip, u32 block) {
+    /* Reject incompatible proposals first, then bind the approved source
+     * to physical NAND. Neither the host nor the kernel slot selects a revision. */
+    enum boot source = boot_kind(chip, APPROVAL->boot);
+    if (source == UNRECOGNIZED) return LAYOUT;
+#ifdef PROBE_stockSpl
+    if (!same(APPROVAL->after, jul_stock, 32) &&
+        !(source == DECEMBER && same(APPROVAL->after, dec_stock, 32))) return RESCUE_BOOT;
+#else
+    if (source == REPAIR_ONLY) return RESCUE_BOOT;
+#ifdef PROBE_customSpl
+    if (source == TORN || (!same(APPROVAL->after, jul_custom, 32) &&
+        !(source == DECEMBER && same(APPROVAL->after, dec_custom, 32)))) return RESCUE_BOOT;
+#endif
+#endif
+
+    /* SPL writes require the entire 2 MiB boot partition, never relocated,
+     * with clean ECC, good markers and an erased tail. */
+    int err = read_blocks(chip, 0, block ? 1 : MAIN_START, READBACK);
+    if (err) return err == RECOVERY_ECC ? BOOT_ECC : err;
+    if (M->pb) return BOOT_ECC;
+    if (!matches(READBACK, APPROVAL->boot)) return RESCUE_BOOT;
+    if (!block && !erased(READBACK + BLOCK / 4, (MAIN_START - 1) * (BLOCK / 4)))
+        return RESCUE_BOOT;
+    if (source != TORN) return OK;
+
+    /* For a known whole-page prefix, the host checks a complete known kernel;
+     * recheck the selected slot's first good block before every erase. */
+    u32 slot = APPROVAL->identity_slot;
+    if (slot != MAIN && slot != RECOVERY) return RESCUE_MAIN;
+    u32 anchor = slot == MAIN ? MAIN_START : KERNEL_START;
+    u32 end = anchor + 64;
+    while (anchor < end) {
+        err = bad_block(chip, anchor);
+        if (!err) break;
+        if (err != BAD_BLOCK) return err;
+        ++anchor;
+    }
+    if (anchor == end || block == anchor) return RESCUE_MAIN;
+    err = read_matching(chip, anchor, APPROVAL->kernel_prefix, RESCUE_MAIN);
+    if (err) return err;
+    return READBACK[0] == 0x56190527u ? OK : RESCUE_MAIN;
+}
 
 static int guard(const struct chip *chip, u32 block) {
     u32 status[2];
@@ -124,12 +162,6 @@ static int writer(const struct chip *chip, u32 index, u32 protection) {
     if (M->flag != APPROVAL->flag) return CHANGED;
     if (same(APPROVAL->before, APPROVAL->after, 32)) return RECOVERY_DATA;
 #if defined(PROBE_stockSpl) || defined(PROBE_customSpl)
-#ifdef PROBE_customSpl
-    if (!same(APPROVAL->after, custom_block, 32) || !same(APPROVAL->before, stock_block, 32))
-        return RESCUE_BOOT;
-#else
-    if (!same(APPROVAL->after, stock_block, 32)) return RESCUE_BOOT;
-#endif
     if (!same(APPROVAL->before, APPROVAL->boot, 32)) return RESCUE_BOOT;
     int err = boot_identity(chip, 0);
     return err ? err : write_verified(chip, 0, protection);

@@ -18,7 +18,7 @@ static const struct chip CHIPS[] = {
 #include "nand_profiles.h"
 #undef NAND
 };
-_Static_assert(sizeof CHIPS / sizeof *CHIPS == 20, "factory DISC NAND allowlist");
+_Static_assert(sizeof CHIPS / sizeof *CHIPS == 21, "factory DISC NAND allowlist");
 
 #define PAGES 64u
 #define BLOCK (NAND_PAGE * PAGES)
@@ -88,7 +88,7 @@ static const struct chip *identify(void) {
         u32 id;
         if (nand_reset() || nand_read_id(addr, &id)) return 0;
         M->id = id;
-        if (id == 0xe5b2) return 0; /* kernel only: never fall back to another RDID */
+        /* Stop on the first audited ID, even if the installed SPL cannot boot it. */
         for (unsigned i = 0; i < sizeof CHIPS / sizeof *CHIPS; ++i)
             if (CHIPS[i].id == id) return &CHIPS[i];
     }
@@ -160,6 +160,8 @@ static int exact_record(const u32 *data, u32 flag) {
     for (unsigned i = n; i < 256; ++i) if (p[i] != ' ') return 0;
     return erased(data + 256 / 4, (BLOCK - 256) / 4);
 }
+
+#include "boot-block.h"
 
 #ifdef PROBE_reader
 #include "reader.h"
