@@ -4,21 +4,7 @@
 #define SCAN   0x5253434du
 #define REBOOT 0x52534342u
 
-/* Cloner VR_REBOOT is not a ROM request. Use the XBurst2 watchdog with
- * about two seconds for the ROM to return the acknowledgement. */
-static int reboot(void) {
-    volatile u32 *clkgr = (volatile u32 *)0xb0000020u;
-    volatile u32 *tcu = (volatile u32 *)0xb0002000u;
-    *clkgr &= ~(1u << 18);           /* enable TCU */
-    tcu[0x3c / 4] = 1u << 16;        /* TSCR: start watchdog clock */
-    tcu[0x04 / 4] = 0;               /* TCER: stop before reprogramming */
-    tcu[0x08 / 4] = 0;               /* TCNT */
-    tcu[0x00 / 4] = 1024;            /* TDR */
-    tcu[0x0c / 4] = (3u << 3) | 2u;  /* TCSR: RTC / 64 */
-    tcu[0x04 / 4] = 1;
-    __asm__ volatile("sync" ::: "memory");
-    return (tcu[0x04 / 4] & 1) ? OK : REBOOT_FAILED;
-}
+#include "disc-power.h"
 
 static int scan(const struct chip *chip, u32 index) {
     u32 start, count;
@@ -52,7 +38,7 @@ static enum boot readback_kind(const struct chip *chip) {
 }
 
 static int reader(const struct chip *chip, u32 request) {
-    if (M->command == REBOOT) {
+    if (M->command == REBOOT || M->command == POWER_OFF_RESCUE || M->command == MASK_ROM_RESCUE) {
         if (request != M->flag || M->flag == ERASED) return CHANGED;
         /* A December SPL can be inspected for repair on E5B2, never booted. */
         if (chip->id == DISC_JULY_ONLY_ID) {
@@ -61,7 +47,7 @@ static int reader(const struct chip *chip, u32 request) {
             if (M->pb) return BOOT_ECC;
             if (readback_kind(chip) != JULY) return RESCUE_BOOT;
         }
-        return reboot();
+        return usb_finish(M->command);
     }
     if (M->command == SCAN) return scan(chip, request);
     /* Bits 16..23 omit slots, except in the two full physical boot batches. */

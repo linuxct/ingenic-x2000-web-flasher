@@ -17,6 +17,8 @@ const status = field('status'), selection = field('selection'), flash = field('f
 const current = field('current'), backup = field('backup');
 const folder = field('folder'), remove = field('remove');
 const progress = field('progress'), checksums = field('checksums');
+const afterFlash = field('after-flash');
+const requests = {reboot: 'Reboot', poweroff: 'Power off', maskrom: 'Mask ROM restart'};
 const selected = new Map();
 const supported = isSupported();
 let backupDirectory, job;
@@ -68,7 +70,7 @@ function update() {
     else {
         if (images.mac) images.mac = {...images.mac, currentSha256: current.value.toLowerCase()};
         try {
-            job = createFlasher({images});
+            job = createFlasher({images, afterFlash: afterFlash.value});
             status.textContent = `Replace: ${job.targets.map(key => partitions[key][0]).join(', ')}. ` +
                 (!backup.checked ? 'No backup.' : backupDirectory ? 'Back up first.' : 'Choose a backup folder.');
             flash.disabled = false;
@@ -159,6 +161,8 @@ for (const [key, [name, format]] of Object.entries(partitions)) {
 
 current.oninput = update;
 backup.onchange = update;
+afterFlash.value = 'reboot';
+afterFlash.onchange = update;
 folder.disabled = typeof window.showDirectoryPicker !== 'function';
 folder.onclick = async () => {
     try {
@@ -182,6 +186,7 @@ flash.onclick = async () => {
         return;
     }
     selection.disabled = flash.disabled = true;
+    const request = requests[afterFlash.value];
     status.textContent = 'Select the X2000 USB device.';
     try {
         // Call flash directly in the click handler so WebUSB can open its chooser.
@@ -192,16 +197,17 @@ flash.onclick = async () => {
                 if (total) progress.value = current / total;
                 status.textContent = total ? `${message} · ${Math.floor(100 * current / total)}%` : message;
             },
-            onReport(text) { field('report').textContent = text; },
+            onReport(text) { field('report').textContent = `${text}\nAfter verification: ${request}.`; },
         });
-        status.textContent = result.writtenBlocks ? `Verified. ${result.writtenBlocks} blocks written. Reboot requested.` :
-            'Everything matched. No blocks written. Reboot requested.';
+        const verified = result.writtenBlocks ? `Verified. ${result.writtenBlocks} blocks written.` :
+            'Everything matched. No blocks written.';
+        status.textContent = `${verified} ${request} requested.`;
     } catch (error) {
         if (error.cancelled) {
             status.textContent = 'No device selected. Nothing written.';
         } else {
             status.classList.add('error');
-            status.textContent = `${error.message}\n` + (error.verified ? 'Flash verified. Reboot not confirmed.' :
+            status.textContent = `${error.message}\n` + (error.verified ? `Flash verified. ${request} not confirmed.` :
                 error.mayHaveWritten ? 'Flash incomplete or uncertain. Keep USB connected. Do not retry blindly.' : 'No NAND writes.');
         }
         if (!error.mayHaveWritten && !error.verified) selection.disabled = flash.disabled = false;

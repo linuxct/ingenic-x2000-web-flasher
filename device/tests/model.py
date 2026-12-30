@@ -116,6 +116,8 @@ class Board:
         if offset == 0x1000 and self.commands:
             if self.commands[-1] == 0x1f:
                 assert self.arg == 0xa0
+                if self.chip == 0xc892 and self.features[0xb0] & 8:
+                    return  # Power Lock Down: BP is frozen even when it is zero.
                 if self.failure != ('relock' if val else 'unlock'):
                     self.features[0xa0] = val
             elif self.commands[-1] == 0x02:
@@ -130,6 +132,15 @@ class Board:
         self.commands.append(cmd)
         if cmd == 0xff:
             self.features[0xc0] = 0
+        elif cmd == 0x66:
+            assert self.chip == 0xc892 and self.features == {0xa0: 0, 0xb0: 0x19, 0xc0: 0}
+        elif cmd == 0x99:
+            assert self.commands[-2] == 0x66
+            if self.failure != 'reset':
+                self.features[0xa0] = 0x38
+                self.features[0xb0] = 0 if self.failure == 'reset-ecc' else 0x10
+                if self.failure == 'reset-id':
+                    self.addressed_id = 0xe5b2
         elif cmd == 0x9f:
             assert width in (0, 1)
             chip = self.addressed_id if width and self.addressed_id is not None else self.chip

@@ -120,11 +120,31 @@ test('a normal build cannot opt into the emergency policy or disable verificatio
     assert.throws(() => createFlasher({images, requires: {mainos: manifest()}}), /overwritten/);
 });
 
+test('final actions are pinned before USB and never add targets', () => {
+    const images = {mainos: manifest()};
+    for (const [options, action] of [[{}, 'reboot'], [{reboot: true}, 'reboot'], [{reboot: false}, null],
+        [{afterFlash: 'reboot'}, 'reboot'], [{afterFlash: 'maskrom'}, 'maskrom'], [{afterFlash: 'poweroff'}, 'poweroff']]) {
+        const input = {images, ...options};
+        const job = createFlasher(input);
+        input.afterFlash = 'other';
+        assert.equal(job.afterFlash, action);
+        assert.deepEqual(job.targets, ['mainos']);
+    }
+    for (const afterFlash of [true, false, 1, null, undefined, 'constructor', 'recovery', 'MASKROM', ['reboot']])
+        assert.throws(() => createFlasher({images, afterFlash}), /afterFlash/);
+    for (const reboot of [true, false])
+        assert.throws(() => createFlasher({images, afterFlash: 'reboot', reboot}), /not both/);
+    assert.throws(() => createFlasher({images, get afterFlash() {throw new Error('getter called');}}), /Unexpected/);
+});
+
 test('Recovery profile binds both images, forbids extra targets and requires explicit SPL consent', () => {
     const images = {recovery: manifest(), recoveryKernel: {...manifest(), size: 2 << 20}};
     const profiles = [{...structuredClone(images), stock: {}}];
     assert.deepEqual(recoveryPlan({images, includeSPL: false}, profiles).targets, ['recovery', 'recoveryKernel']);
-    const patched = recoveryPlan({images, includeSPL: true}, profiles, btoa('patch'));
+    const patched = recoveryPlan({images, includeSPL: true, afterFlash: 'maskrom'}, profiles, btoa('patch'));
+    assert.equal(patched.afterFlash, 'maskrom');
+    assert.throws(() => recoveryPlan({images, includeSPL: false, afterFlash: 'none'}, profiles), /afterFlash/);
+    assert.throws(() => recoveryPlan({images, includeSPL: false, afterFlash: 'poweroff', reboot: false}, profiles), /not both/);
     assert.deepEqual(patched.targets, ['recovery', 'recoveryKernel', 'spl']);
     assert.equal(patched.files.spl, undefined);
     for (const includeSPL of [undefined, 'true', 1])
@@ -139,7 +159,10 @@ test('rejects mixed releases, never implicitly upgrades partial stock rescue to 
     const images = {spl: {...manifest(), sha256: JUL.stock, size: 2 << 20}, recovery: manifest(),
         recoveryKernel: {...manifest(), size: 1 << 20}, mainos: manifest(), mainKernel: {...manifest(), size: 1 << 20}};
     const profiles = [structuredClone(images)];
-    const partial = plan({images, includeMainOS: false}, profiles);
+    const partial = plan({images, includeMainOS: false, afterFlash: 'poweroff'}, profiles);
+    assert.equal(partial.afterFlash, 'poweroff');
+    assert.throws(() => plan({images, includeMainOS: true, afterFlash: 'mainos'}, profiles), /afterFlash/);
+    assert.throws(() => plan({images, includeMainOS: false, afterFlash: 'maskrom', reboot: true}, profiles), /not both/);
     assert.deepEqual(partial.targets, ['recovery', 'recoveryKernel', 'spl']);
     assert.equal(partial.files.mainos, undefined);
     assert.equal(partial.files.mainKernel.sha256, images.mainKernel.sha256);

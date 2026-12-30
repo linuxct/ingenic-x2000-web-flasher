@@ -4,6 +4,8 @@ import {GROUP_END, NAND_IDS} from './disc.mjs';
 export const BASE = 0xb2401000, ENTRY = 0xb2401800, READBACK = 0xa0400000;
 export const READ_RESCUE = 0x52534352, WRITE_RESCUE = 0x52534357;
 export const SCAN_RESCUE = 0x5253434d, REBOOT_RESCUE = 0x52534342;
+export const MASK_ROM_RESCUE = 0x52534355, POWER_OFF_RESCUE = 0x52534350;
+const isFinal = command => command === REBOOT_RESCUE || command === MASK_ROM_RESCUE || command === POWER_OFF_RESCUE;
 const INCOMING = 0xa0600000, BLOCK = 128 << 10, BOOT = 264, MAIN = 280, END = 2048;
 const SRAM_END = 0xb2404000, CHUNK = 16 << 10;
 const REQUEST = 0x31514552, DONE = 0x314e4f44, MESSAGE = 64;
@@ -30,8 +32,10 @@ const ERRORS = [
     'SPL is no longer stock', 'on-device Custom SPL hash mismatch', 'Uncorrectable NAND ECC',
     'Block changed before erase', 'Block transfer SHA-256 mismatch',
     'boot changed or not eligible for stock restore', 'Stock kernel identity mismatch',
-    'watchdog did not start',
+    'watchdog did not start', 'Mask ROM request failed', 'Power off failed',
 ];
+
+class Disconnected extends Error {}
 
 function input({status, data}, size) {
     if (status !== 'ok' || data?.byteLength !== size) throw new Error('Failed or short USB read');
@@ -46,7 +50,7 @@ function checkRequest(command, index, chip) {
     if (!isChip(chip) && !(chip === 0 && command === READ_RESCUE && index === BOOT))
         throw new Error('Invalid or missing NAND ID');
     if (command === SCAN_RESCUE && GROUP_END.has(index)) return;
-    if (command === REBOOT_RESCUE && [1, 2, 3].includes(index)) return;
+    if (isFinal(command) && [1, 2, 3].includes(index)) return;
     if (Number.isInteger(index) && index >= 0) {
         const base = index & 0xffff;
         if (command === READ_RESCUE && index < (255 << 16) && base < END && base % 8 === 0 &&
@@ -77,8 +81,8 @@ function reply(bytes, args) {
     if (((held | bouncing) & ~KEYS) || (held & bouncing)) fail('Invalid button state');
     if (!isChip(chip) || (expected && chip !== expected)) fail('Unexpected NAND ID');
     // pb is the ECC block mask, pe the count across up to two physical reads.
-    if (command === REBOOT_RESCUE) {
-        if (flag !== index || pb || pe) fail('Invalid reboot acknowledgement');
+    if (isFinal(command)) {
+        if (flag !== index || pb || pe) fail('Invalid final action acknowledgement');
     } else if (command === SCAN_RESCUE) {
         if (pb || pe) fail('Invalid marker scan status');
     } else if (command === READ_RESCUE) {
@@ -102,7 +106,7 @@ export class WebRom {
     #busy = false;
     #closed;
     #disconnect = event => {
-        if (event.device === this.#device) this.close(new Error('DISC disconnected'));
+        if (event.device === this.#device) this.close(new Disconnected('DISC disconnected'));
     };
 
     constructor(device) {
@@ -177,7 +181,7 @@ export class WebRom {
         signal.throwIfAborted();
         return new Promise((resolve, reject) => {
             const abort = () => finish(reject, signal.reason);
-            const timer = setTimeout(() => action ? finish(reject, new Error(message)) : finish(resolve), ms);
+            const timer = setTimeout(() => action ? finish(reject, new DOMException(message, 'TimeoutError')) : finish(resolve), ms);
             function finish(done, value) {
                 clearTimeout(timer);
                 signal.removeEventListener('abort', abort);
@@ -250,6 +254,25 @@ export class WebRom {
         return this.#run(() => this.#transfer(INCOMING, bytes));
     }
 
+    async #commitPowerOff(args) {
+        // Only a validated PREPARE reply authorizes re-entering the reader.
+        // Leave that exact mailbox in place; never replay a lost START1.
+        this.signal.throwIfAborted();
+        try {
+            await this.#control(4, ENTRY);
+            await this.#wait(null, 500);
+            reply(await this.#read(BASE, MESSAGE), args);
+        } catch (error) {
+            // Only loss of the device or a timeout *after* requesting power
+            // off is expected. Neither proves that the player powered down.
+            if (!(error instanceof Disconnected) && error.name !== 'NotFoundError' && error.name !== 'TimeoutError')
+                throw error;
+            await this.close(error);
+            return;
+        }
+        throw new Error('Power off failed: DISC still responds over USB');
+    }
+
     async #step(command, index, chip) {
         checkRequest(command, index, chip);
         const nonce = crypto.getRandomValues(new Uint32Array(1))[0];
@@ -259,10 +282,12 @@ export class WebRom {
         [REQUEST, ...args].forEach((value, i) => view.setUint32(i * 4, value, true));
         await this.#transfer(BASE, bytes);
         await this.#control(4, ENTRY);
-        const delay = command === REBOOT_RESCUE ? 20 : command === SCAN_RESCUE ? 600 :
+        const delay = isFinal(command) ? 20 : command === SCAN_RESCUE ? 600 :
             command === READ_RESCUE ? 120 : index === BOOT ? 2000 : 250;
         await this.#wait(null, delay);
-        return reply(await this.#read(BASE, MESSAGE), args);
+        const status = reply(await this.#read(BASE, MESSAGE), args);
+        if (command === POWER_OFF_RESCUE) await this.#commitPowerOff(args);
+        return status;
     }
 
     async step(command, index, chip) {

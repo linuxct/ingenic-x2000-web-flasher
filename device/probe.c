@@ -47,7 +47,7 @@ static const char names[][12] = {"", "ota:kernel", "ota:kernel2", "ota:backup", 
 enum error { OK, BAD_REQUEST, IO, CHIP, CONFIG, BAD_BLOCK = 6, LAYOUT, RECORD, CHANGED,
              UNLOCK = 11, ERASE, PROGRAM, VERIFY, RELOCK, MARKER, BOOT_ECC = 24,
              UNPROTECTED, RECOVERY_ECC = 28, RECOVERY_CHANGED, RECOVERY_DATA,
-             RESCUE_BOOT, RESCUE_MAIN, REBOOT_FAILED };
+             RESCUE_BOOT, RESCUE_MAIN, REBOOT_FAILED, MASK_ROM_FAILED, POWER_OFF_FAILED };
 struct mailbox {
     u32 magic, nonce, command, expected, expected_id;
     u32 pb, pe, held, bouncing, id, flag, erase_attempted, error;
@@ -184,7 +184,12 @@ static int inspect(void) {
     u32 config, protection;
     if (nand_get_feature(FEAT_CONFIG, &config) || !(config & CFG_ECC_EN) ||
         nand_get_feature(FEAT_PROTECT, &protection)) return CONFIG;
+#ifdef PROBE_reader
+    int guard = usb_protection(chip->id, config, protection);
+    if (guard) return guard;
+#else
     if (!(protection & A0_PROTECT)) return UNPROTECTED;
+#endif
     int err = read_blocks(chip, OTA_BLOCK, 1, SNAPSHOT);
     if (err) return err;
     if (exact_record(SNAPSHOT, MAIN)) M->flag = MAIN;
@@ -208,6 +213,9 @@ static int inspect(void) {
 }
 
 void probe(void) {
+#ifdef PROBE_reader
+    usb_commit_shutdown();
+#endif
     if (M->magic != REQUEST) return;
     M->magic = 0; /* Consume before acting; a second START1 is not a request. */
     M->flag = UNKNOWN;
@@ -215,7 +223,8 @@ void probe(void) {
     M->error = BAD_REQUEST;
     sample();
 #ifdef PROBE_reader
-    if (M->command == READ || M->command == SCAN || M->command == REBOOT)
+    if (M->command == READ || M->command == SCAN || M->command == REBOOT ||
+        M->command == MASK_ROM_RESCUE || M->command == POWER_OFF_RESCUE)
 #else
     /* A fresh mailbox alone cannot re-arm a consumed SRAM approval, even
      * on NAND failure. Keep the nonce and request fields for the ROM echo. */

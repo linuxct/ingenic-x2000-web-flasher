@@ -32,6 +32,15 @@
       </div>
       <small id="backup-note" hidden></small>
     </div>
+    <details>
+      <summary id="after-flash-label">After flashing (optional)</summary>
+      <select id="after-flash" aria-labelledby="after-flash-label" aria-describedby="after-flash-help" autocomplete="off">
+        <option value="reboot">Reboot normally (default)</option>
+        <option value="poweroff">Power off</option>
+        <option value="maskrom">Restart in Mask ROM</option>
+      </select>
+      <p id="after-flash-help">A normal reboot starts MainOS unless a pending boot flag selects Recovery. Choose Mask ROM for a fresh USB session.</p>
+    </details>
   </fieldset>
   <p id="warnings"></p>
   <details id="checksums" hidden><summary>Image SHA-256</summary><dl></dl></details>
@@ -48,7 +57,7 @@
     <p>You will know the Disc is in Mask ROM if the backlight is on but there's nothing shown on the screen (dark picture). Connect only one Disc.</p>
     <p>On Windows, use <a href="https://zadig.akeo.ie/" target="_blank" rel="noopener">Zadig</a> to install WinUSB for the Mask ROM device <strong>A108:EAEF</strong> only.</p>
   </details>
-  <p id="notice">Choosing the USB device starts flashing. Keep it connected until verification and reboot finish.</p>
+  <p id="notice">Choosing the USB device starts flashing. Keep it connected until the flasher finishes.</p>
   <button id="flash" type="button" disabled>Flash via USB</button>
   <progress id="progress" aria-label="Flash progress" max="1" hidden></progress>
   <output id="status" role="status">Loading flasher…</output>

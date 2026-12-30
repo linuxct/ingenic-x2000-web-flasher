@@ -50,11 +50,24 @@ function descriptor(key, item, readOnly) {
     return {size, sha256, chunks, base: url.href};
 }
 
+function finalAction(options) {
+    if (Object.hasOwn(options, 'reboot')) {
+        if (Object.hasOwn(options, 'afterFlash')) throw new TypeError('Choose either reboot or afterFlash, not both');
+        if (typeof options.reboot !== 'boolean') throw new TypeError('reboot must be a boolean');
+        return options.reboot ? 'reboot' : null;
+    }
+    if (!Object.hasOwn(options, 'afterFlash')) return 'reboot';
+    const {afterFlash} = options;
+    if (!['reboot', 'poweroff', 'maskrom'].includes(afterFlash))
+        throw new TypeError('afterFlash must be reboot, poweroff or maskrom');
+    return afterFlash;
+}
+
 export function plan(options, profiles) {
     const rescue = profiles !== undefined;
-    fields(options, rescue ? ['images', 'includeMainOS', 'reboot'] : ['images', 'requires', 'reboot'], 'plan');
-    const {images, reboot = true, requires = {}, includeMainOS} = options;
-    if (typeof reboot !== 'boolean') throw new TypeError('reboot must be a boolean');
+    fields(options, ['images', rescue ? 'includeMainOS' : 'requires', 'reboot', 'afterFlash'], 'plan');
+    const {images, requires = {}, includeMainOS} = options;
+    const afterFlash = finalAction(options);
     fields(images, rescue ? FACTORY_KEYS : INSTALL, 'image');
     fields(requires, ['mainos', 'mainKernel', 'recovery', 'recoveryKernel'], 'prerequisite');
     const files = Object.create(null), pins = Object.create(null);
@@ -72,18 +85,18 @@ export function plan(options, profiles) {
     }
     const targets = INSTALL.filter(k => files[k] && !(rescue && !includeMainOS && k === 'mainKernel'));
     if (!targets.length) throw new Error('Select at least one partition');
-    return {files, pins, targets: Object.freeze(targets), reboot, rescue,
+    return {files, pins, targets: Object.freeze(targets), afterFlash, rescue,
         downloadBytes: Object.values(files).reduce((sum, f) => sum + (f.file ? 0 : f.size), 0)};
 }
 
 // The entire pair must match one published release. The optional SPL is
 // derived from the verified device read, never accepted as a download here.
 export function recoveryPlan(options, profiles, selector) {
-    fields(options, ['images', 'includeSPL'], 'Recovery plan');
-    const {images, includeSPL} = options;
+    fields(options, ['images', 'includeSPL', 'reboot', 'afterFlash'], 'Recovery plan');
+    const {includeSPL, ...selection} = options;
     const keys = ['recovery', 'recoveryKernel'];
-    fields(images, keys, 'Recovery image');
-    const request = plan({images});
+    fields(selection.images, keys, 'Recovery image');
+    const request = plan(selection);
     const profile = profiles.find(row => keys.every(key =>
         request.files[key]?.sha256 === row[key].sha256 && request.files[key].size === row[key].size));
     if (!profile || typeof includeSPL !== 'boolean') throw new Error('Missing or mixed Recovery profile');

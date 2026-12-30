@@ -2,6 +2,7 @@
 """Exercise the linked RAM binaries with synthetic NAND, never USB."""
 import os
 from pathlib import Path
+import struct
 import unittest
 
 from interrupted import DEC, JUL, blocks
@@ -9,6 +10,9 @@ from model import (ANCHOR, BLANK, BLOCK, Board, ECC, EMPTY_PAGE, MAIN, MAIL, NAM
                    PAGE, READ, READBACK, REBOOT, RECOVERY, SCAN, TARGET, WRITE, digest, record)
 
 ROOT = RECOVERY + 64 * 64
+MASK_ROM, POWER_OFF = 0x52534355, 0x52534350
+CPM_SLPC, CPM_CPSPR = 0x100000cc, 0x10000034
+SW_BOOT = 0x42575300
 DEC_STOCK = bytes.fromhex('fe425319de192ce1bbefe1065e419ad7fb054343d48e98db7bdfac9d98d93123')
 DEC_CUSTOM = bytes.fromhex('932d6712987c736eaf49dec096785cf8bbde138bbf99668cb4ec6aa449d91237')
 JUL_STOCK = bytes.fromhex('4e39b12b5f6162194bf68b3e443ac2e89db527a916d5c1f9667874dc87ff29f2')
@@ -59,7 +63,7 @@ class Probes(unittest.TestCase):
                     continue
                 with self.subTest(probe=name, index=i):
                     self.assertEqual(b.write(i).error, 1)
-            for command in (READ, SCAN, REBOOT, 0x32544553, 0x59414c50, 0x52454357):
+            for command in (READ, SCAN, REBOOT, MASK_ROM, POWER_OFF, 0x32544553, 0x59414c50, 0x52454357):
                 b.approve(first)
                 self.assertEqual(b.step(command, first).error, 1)
             self.no_unlock(b)
@@ -69,6 +73,105 @@ class Probes(unittest.TestCase):
             b.approve(64)
             self.assertEqual(b.step(command, 64).error, 1)
         self.no_unlock(b)
+
+    def test_linux_handoff_consumed_once_and_protection_verified(self):
+        for slpc, scratch, lock, failure, error in (
+                (SW_BOOT, 0x3535, 0, '', 0), (0, 0x3535, 0, '', 25),
+                (SW_BOOT, 0x1a1a, 0, '', 25), (SW_BOOT | 2, 0x3535, 0, '', 25),
+                (SW_BOOT, 0x3535, 0x80, '', 25), (SW_BOOT, 0x3535, 0, 'relock', 15)):
+            b = Board()
+            b.uc.mem_write(CPM_SLPC, struct.pack('<I', slpc))
+            b.uc.mem_write(CPM_CPSPR, struct.pack('<I', scratch))
+            b.features[0xa0] = lock
+            b.failure = failure
+            self.assertEqual(b.step(READ, 264, 0).error, error)
+            self.assertFalse(b.changes or b.watchdog)
+            self.assertNotIn(6, b.commands)  # WREN
+            self.assertEqual(b.commands.count(0x1f), int(error != 25))
+            self.assertEqual(b.features[0xa0], lock if error else 0x38)
+            if slpc == SW_BOOT:
+                self.assertEqual(b.uc.mem_read(CPM_SLPC, 4), bytes(4))
+                b.failure = ''
+                b.features[0xa0] = 0
+                self.assertEqual(b.step(READ, 264, 0).error, 25)
+
+    def test_linux_handoff_only_restores_documented_power_on_locks(self):
+        bp = {0x0b12, 0xa1e5, 0xba72, 0xc222, 0xc226, 0xc2a6, 0xc832, 0xc852, 0xc892,
+              0xc8b2, 0xc8d2, 0xc952, 0xe522, 0xe572, 0xe5b2, 0xe5f2}
+        for chip in ECC:
+            with self.subTest(chip=hex(chip)):
+                lock = 0x38 if chip in bp else 0x7c if chip in (0x2c24, 0xcd72) else 0
+                b = Board(chip=chip)
+                b.uc.mem_write(CPM_SLPC, struct.pack('<I', SW_BOOT))
+                b.uc.mem_write(CPM_CPSPR, struct.pack('<I', 0x3535))
+                b.features[0xa0] = 0
+                self.assertEqual(b.step(READ, 264, 0).error, 0 if lock else 25)
+                self.assertEqual(b.features[0xa0], lock)
+                self.assertEqual(b.commands.count(0x1f), int(bool(lock)))
+                self.assertNotIn(6, b.commands)
+                self.assertFalse(b.changes or b.watchdog)
+
+    def test_m7_linux_power_lock_requires_reset_and_full_power_on_state(self):
+        for fault in ('', 'reset', 'reset-ecc', 'reset-id'):
+            with self.subTest(fault=fault):
+                b = Board()
+                b.uc.mem_write(CPM_SLPC, struct.pack('<I', SW_BOOT))
+                b.uc.mem_write(CPM_CPSPR, struct.pack('<I', 0x3535))
+                b.features.update({0xa0: 0, 0xb0: 0x19})
+                b.failure = fault
+                self.assertEqual(b.step(READ, 264, 0).error, 15 if fault else 0)
+                self.assertEqual(b.commands.count(0x99), 1)
+                self.assertNotIn(6, b.commands)
+                self.no_unlock(b)
+                if fault:
+                    self.assertFalse(b.reads)
+                else:
+                    self.assertEqual(b.features[0xa0], 0x38)
+                    self.assertEqual(b.features[0xb0], 0x10)
+
+    def test_mask_rom_is_explicit_and_never_armed_on_fault(self):
+        for cmd in (MASK_ROM, POWER_OFF):
+            b = Board()
+            self.assertEqual(b.step(cmd, 2).error, 9)
+            self.assertEqual(b.step(cmd, 1, 0).error, 1)
+            self.assertFalse(b.watchdog)
+            self.no_unlock(b)
+        for action, failure in ((MASK_ROM, ''), (REBOOT, ''), (MASK_ROM, 'watchdog')):
+            b = Board()
+            b.failure = failure
+            self.assertEqual(b.step(action, 1).error, 33 if failure else 0)
+            expected = SW_BOOT | 2 if action == MASK_ROM and not failure else 0
+            self.assertEqual(b.uc.mem_read(CPM_SLPC, 4), struct.pack('<I', expected))
+            self.assertEqual(b.watchdog[-1], (4, 1))
+            self.no_unlock(b)
+
+    def test_shutdown_needs_matching_ack_and_is_not_replayable(self):
+        for fault in ('', 'nonce', 'command', 'clock', 'write-enable'):
+            b = Board()
+            writes = []
+            def read(uc, off, size, data):
+                if off == 0:
+                    return 0 if fault == 'clock' else 0x80
+                self.assertEqual(off, 0x3c)
+                return 0 if fault == 'write-enable' else 1 << 31
+
+            def write(uc, off, size, value, data):
+                if off == 0x3c:
+                    self.assertEqual(value, 0xa55a)
+                else:
+                    writes.append((off, value))
+
+            b.uc.mmio_map(0x10003000, 0x1000, read, None, write, None)
+            self.assertEqual(b.step(POWER_OFF, 1).error, 35 if fault == 'clock' else 0)
+            self.assertFalse(writes)
+            if fault in ('nonce', 'command'):
+                b.uc.mem_write(MAIL + (4 if fault == 'nonce' else 8), bytes(4))
+            b.start()
+            b.start()
+            expected = [(0x24, 0x7fe0), (0x28, 0x800), (0x30, 0), (0x2c, 0), (0, 0x81), (0x20, 1)]
+            self.assertEqual(writes, [] if fault else expected)
+            self.assertFalse(b.watchdog)
+            self.no_unlock(b)
 
     def test_first_last_physical_addresses_and_pending_selector(self):
         for name, limits in SCOPES.items():

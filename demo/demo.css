@@ -16,8 +16,9 @@ legend { padding: 0 0 .4rem; font-weight: bold; }
 .backup-toggle { display: flex; align-items: center; gap: .5rem; min-height: 2.75rem; border-top: 1px solid #ddd; cursor: pointer; }
 .backup-toggle input { margin: 0; cursor: inherit; }
 button, input { font: inherit; }
-button, input::file-selector-button { padding: .28rem .55rem; font: inherit; }
-button:enabled, input:enabled::file-selector-button, summary { cursor: pointer; }
+button, select, input::file-selector-button { padding: .28rem .55rem; font: inherit; }
+button:enabled, select:enabled, input:enabled::file-selector-button, summary { cursor: pointer; }
+select { max-width: 100%; }
 #identity { margin: .5rem 0 1rem; }
 #current { display: block; width: 100%; box-sizing: border-box; margin: .35rem 0; font-family: monospace; }
 summary { padding: .35rem 0; width: fit-content; }
@@ -36,5 +37,5 @@ footer { margin-top: 1.5rem; }
   .row { grid-template-columns: minmax(0, 1fr) auto; padding: .6rem 0; }
   .row > :first-child, .row .error { grid-column: 1 / -1; }
   .row small { display: inline; }
-  button, input::file-selector-button, summary { padding-block: .55rem; }
+  button, select, input::file-selector-button, summary { padding-block: .55rem; }
 }

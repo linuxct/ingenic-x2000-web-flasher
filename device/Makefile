@@ -48,9 +48,10 @@ build/disc-sfc.c: build/sfc.c FORCE
 
 $(PROBES): boot-block.h interrupted.h build/sha256.h build/sha256.c
 $(WRITERS): writer.h
-build/reader.bin: reader.h
+build/reader.bin: reader.h disc-power.h
+build/reader.bin: INLINE_SFC := build/disc-sfc.c
 $(PROBES): build/%.bin: start.S probe.c nand_profiles.h ram.ld Makefile build/nand.h build/disc-sfc.c
-	$(CROSS)gcc $(FLAGS) -Tram.ld -DPROBE_$* $(filter %.S %.c,$^) -o build/$*.elf
+	$(CROSS)gcc $(FLAGS) -Tram.ld -DPROBE_$* $(filter-out $(INLINE_SFC),$(filter %.S %.c,$^)) -o build/$*.elf
 	$(CROSS)nm build/$*.elf > build/$*.symbols
 	@if test '$*' = reader; then ! grep -E ' (nand_erase|nand_program|nand_set_feature)$$' build/$*.symbols; fi
 	$(CROSS)objcopy -O binary build/$*.elf $@

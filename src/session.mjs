@@ -2,7 +2,8 @@
 // One Mask ROM session. Based on SDCR's rescue protocol; no public raw writes.
 import {sha256} from '@noble/hashes/sha2.js';
 import {bytesToHex} from '@noble/hashes/utils.js';
-import {BASE, ENTRY, READBACK, READ_RESCUE, REBOOT_RESCUE, SCAN_RESCUE, WRITE_RESCUE} from './usb.mjs';
+import {BASE, ENTRY, READBACK, READ_RESCUE, REBOOT_RESCUE, MASK_ROM_RESCUE, POWER_OFF_RESCUE,
+    SCAN_RESCUE, WRITE_RESCUE} from './usb.mjs';
 import {BLOCK, BATCH, BOOT, MAIN, SLOTS, GROUP_END, NAND_IDS, JULY_ONLY_ID, splProfile} from './disc.mjs';
 import {INTERRUPTED} from './interrupted.mjs';
 import {digest, equal, kernelSize, validateImage} from './image.mjs';
@@ -12,6 +13,11 @@ import {PartitionBackup} from './backup.mjs';
 
 const BOOT_POSITIONS = Array.from({length: MAIN - BOOT}, (_, i) => BOOT + i);
 const FLAGS = ['', 'MainOS', 'Recovery', 'Backup', 'erased'];
+const FINAL_ACTIONS = {
+    reboot: [REBOOT_RESCUE, 'Images verified. Requesting reboot…'],
+    poweroff: [POWER_OFF_RESCUE, 'Images verified. Requesting power off…'],
+    maskrom: [MASK_ROM_RESCUE, 'Images verified. Requesting a fresh Mask ROM session…'],
+};
 // In a general installer a site-provided kernel cannot establish board identity.
 // Dedicated rescue builds instead bind the complete OTA pair at build time.
 const FACTORY_KERNELS = {
@@ -452,12 +458,13 @@ export class Session {
         if (target && target !== expected) await this.#programSpl(target);
         this.verified = true;
         this.#report(this.#summary.join('\n'));
-        const reboot = this.#kit.request.reboot;
-        if (reboot) {
-            this.#progress('reboot', 'Images verified. Requesting reboot…');
-            await this.#step(REBOOT_RESCUE, this.#flag);
+        const {afterFlash} = this.#kit.request;
+        if (afterFlash !== null) {
+            const [command, message] = FINAL_ACTIONS[afterFlash];
+            this.#progress(afterFlash, message);
+            await this.#step(command, this.#flag);
         }
         return {verified: true, writtenBlocks: this.#written, correctedReads: this.#corrections,
-            nand: this.#chip, rebootRequested: reboot};
+            nand: this.#chip, afterFlash, rebootRequested: afterFlash === 'reboot'};
     }
 }

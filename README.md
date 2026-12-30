@@ -57,7 +57,7 @@ Use the SHA-256 and exact byte length from your trusted release process. The [ex
 import {createFlasher, isSupported} from './index.mjs';
 import {images} from './images.mjs';
 
-const job = createFlasher({images: {mainos: images.mainos}, reboot: true});
+const job = createFlasher({images: {mainos: images.mainos}});
 const button = document.querySelector('button');
 const status = document.querySelector('output');
 button.disabled = !isSupported();
@@ -82,9 +82,20 @@ button.onclick = async () => {
 
 Show `job.targets` and the consequences **before** the click. Choosing the device starts the selected operation immediately, without a backup. Charge the Disc, power off, hold VOL− while connecting a USB data cable, then release VOL−. Connect one Disc. Use a top-level Chromium page. Windows requires WinUSB for **A108:EAEF**. Keep the tab open and cable connected until verification finishes.
 
+You can also enter Mask ROM from SDCR’s **Reboot** menu with USB connected. Linux leaves some NAND chips unlocked. On a recognized software restart, the reader restores and verifies the chip’s documented volatile block protection before proceeding. If the flasher reports that protection is off, power down completely and use VOL− instead.
+
 ## Flash plans
 
-`createFlasher({images, requires, reboot})` accepts any nonempty subset of these eight named partitions. Omitted targets are never written. `reboot` defaults to `true`; set it to `false` to leave the player in Mask ROM. The engine determines safe order, block placement, verification and retries, not the webpage.
+`createFlasher({images, requires, afterFlash})` accepts any nonempty subset of these eight named partitions. Omitted targets are never written. The engine determines safe order, block placement, verification and retries, not the webpage.
+
+**After verification:** `createFlasher`, `createStockRescue` and `createRecoveryInstall` accept an optional `afterFlash`:
+- `'reboot'` (default): boot normally, usually MainOS. An existing boot selector can override that.
+- `'poweroff'`: request shutdown.
+- `'maskrom'`: restart into a fresh Mask ROM USB session. Select the device again for another job.
+
+None of these choices adds a partition or changes the OTA selector. The legacy `reboot: true` requests normal boot; `reboot: false` sends no final command and leaves the current Mask ROM session in place. Do not combine `reboot` with `afterFlash`.
+
+`job.afterFlash` and `result.afterFlash` name the action (`null` for `reboot: false`). `result.rebootRequested` is true only for normal reboot. A request or USB disconnect does not confirm boot or shutdown. If the final command fails, `flash()` rejects with `error.verified === true`: the images passed verification.
 
 | Image key | Disc partition | Accepted input |
 | --- | --- | --- |

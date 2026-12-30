@@ -32,6 +32,7 @@ function emit(callback, value) {
 function installer(request) {
     return Object.freeze({
         targets: request.targets,
+        afterFlash: request.afterFlash,
         downloadBytes: request.downloadBytes,
         // For a publisher/CI smoke test; flash always validates fresh private data.
         async verifyFiles() {

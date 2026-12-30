@@ -2,7 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setImmediate} from 'node:timers/promises';
-import {WebRom, BASE, ENTRY, READBACK, READ_RESCUE, REBOOT_RESCUE, SCAN_RESCUE, WRITE_RESCUE} from '../src/usb.mjs';
+import {WebRom, BASE, ENTRY, READBACK, READ_RESCUE, REBOOT_RESCUE, MASK_ROM_RESCUE,
+    POWER_OFF_RESCUE, SCAN_RESCUE, WRITE_RESCUE} from '../src/usb.mjs';
 
 const CHIP = 0xc8d2, PLAY = 0x8000, BLOCK = 131072;
 const ok = bytesWritten => ({status: 'ok', bytesWritten});
@@ -153,7 +154,8 @@ test('only the first aligned boot read may use wildcard ID', async t => {
         [READ_RESCUE, 273, CHIP], [WRITE_RESCUE, 265, CHIP], [WRITE_RESCUE, 1369, CHIP],
         [WRITE_RESCUE, 1375, CHIP], [WRITE_RESCUE, 2048, CHIP], [READ_RESCUE, 2048, CHIP],
         [SCAN_RESCUE, 264, CHIP], [SCAN_RESCUE, 0, 0], [SCAN_RESCUE, 288, CHIP],
-        [REBOOT_RESCUE, 1, 0], [REBOOT_RESCUE, 0, CHIP], [REBOOT_RESCUE, 4, CHIP],
+        ...[REBOOT_RESCUE, MASK_ROM_RESCUE, POWER_OFF_RESCUE].flatMap(command =>
+            [[command, 1, 0], [command, 0, CHIP], [command, 4, CHIP], [command, 1.5, CHIP]]),
         [READ_RESCUE, (2 << 16) | 264, CHIP], [READ_RESCUE, 255 << 16, CHIP],
         [WRITE_RESCUE, 2, 0xffff], [WRITE_RESCUE, 344, 0xe5b3], [WRITE_RESCUE, 344, 0x1234],
         [READ_RESCUE, 8, 65536], [1, 0, CHIP]]) {
@@ -211,21 +213,119 @@ for (const [label, offset, value, reason] of [
     assert.equal(device.opened, false);
 });
 
-test('reboot must acknowledge the preserved boot selector without an erase', async t => {
+for (const [command, wire] of [[REBOOT_RESCUE, 0x52534342], [MASK_ROM_RESCUE, 0x52534355]])
+test(`${wire.toString(16)} starts once and must acknowledge the preserved boot selector without an erase`, async t => {
     const {device, tick} = fixture(t);
     const rom = await WebRom.open();
     device.probe = view => {
-        assert.equal(view.getUint32(8, true), 0x52534342);
+        assert.equal(view.getUint32(8, true), wire);
         assert.equal(view.getUint32(16, true), CHIP);
         respond(view);
     };
-    const pending = rom.step(REBOOT_RESCUE, 1, CHIP);
+    const pending = rom.step(command, 1, CHIP);
     await tick(20);
     assert.equal((await pending).erased, 0);
-    const stale = assert.rejects(rom.step(REBOOT_RESCUE, 2, CHIP), /reboot acknowledgement/);
+    assert.equal(device.starts, 1);
+    const stale = assert.rejects(rom.step(command, 2, CHIP), /action acknowledgement/);
     await tick(20);
     await stale;
+    assert.equal(device.starts, 2);
     assert.equal(device.opened, false);
+});
+
+for (const [label, offset, value, reason] of [
+    ['stale nonce', 4, null, /Stale/], ['wrong command', 8, REBOOT_RESCUE, /Stale/],
+    ['wrong index', 12, 2, /Stale/], ['wrong requested chip', 16, 0, /Stale/],
+    ['ECC mask', 20, 1, /acknowledgement/], ['corrected pages', 24, 1, /acknowledgement/],
+    ['changed chip', 36, 0xe5b2, /NAND ID/], ['changed selector', 40, 2, /acknowledgement/],
+    ['erase attempted', 44, 1, /erase/], ['refused preparation', 48, 35, /Power off failed/],
+    ['wrong boot decision', 52, 0, /decision/],
+]) test(`power off never commits after ${label}`, async t => {
+    const {device, tick} = fixture(t);
+    const rom = await WebRom.open();
+    device.probe = view => {
+        respond(view);
+        view.setUint32(offset, value ?? ~view.getUint32(offset, true), true);
+    };
+    const failed = assert.rejects(rom.step(POWER_OFF_RESCUE, 1, CHIP), reason);
+    await tick(20);
+    await failed;
+    assert.equal(device.starts, 1);
+    assert.equal(device.opened, false);
+});
+
+test('disconnect before the power off acknowledgement is not an accepted shutdown request', async t => {
+    const {device, usb, tick} = fixture(t);
+    const rom = await WebRom.open();
+    device.probe = view => respond(view);
+    const failed = assert.rejects(rom.step(POWER_OFF_RESCUE, 1, CHIP), /disconnected/);
+    await tick(19);
+    usb.dispatchEvent(Object.assign(new Event('disconnect'), {device}));
+    await failed;
+    assert.equal(device.starts, 1);
+});
+
+test('power off commits only by a second START1 over the validated mailbox', async t => {
+    const {device, usb, tick} = fixture(t);
+    const rom = await WebRom.open();
+    const uploads = t.mock.method(device, 'transferOut');
+    let prepared;
+    device.probe = view => {
+        if (device.starts === 1) {
+            assert.equal(view.getUint32(8, true), 0x52534350);
+            assert.equal(view.getUint32(12, true), 1);
+            assert.equal(view.getUint32(16, true), CHIP);
+            respond(view);
+            prepared = view.buffer;
+        } else {
+            assert.equal(view.buffer, prepared);
+            assert.equal(view.getUint32(0, true), 0x314e4f44);
+        }
+    };
+    const pending = rom.step(POWER_OFF_RESCUE, 1, CHIP);
+    await tick(19);
+    assert.equal(device.starts, 1);
+    await tick(1);
+    assert.equal(device.starts, 2);
+    assert.equal(uploads.mock.callCount(), 1);
+    usb.dispatchEvent(Object.assign(new Event('disconnect'), {device}));
+    assert.equal((await pending).erased, 0);
+    assert.equal(device.opened, false);
+});
+
+for (const [label, fault, reason] of [
+    ['still responsive', () => {}, /still responds/],
+    ['refused shutdown', view => view.setUint32(48, 35, true), /Power off failed/],
+    ['control error', () => {throw new DOMException('Control failed', 'NetworkError');}, /Control failed/],
+    ['short status read', (_, d) => {d.transferIn = async () => incoming(new Uint8Array(63));}, /short USB read/],
+]) test(`power off rejects ${label} without replay`, async t => {
+    const {device, tick} = fixture(t);
+    const rom = await WebRom.open();
+    device.probe = view => device.starts === 1 ? respond(view) : fault(view, device);
+    const failed = assert.rejects(rom.step(POWER_OFF_RESCUE, 1, CHIP), reason);
+    await tick(20);
+    await tick(500);
+    await failed;
+    assert.equal(device.starts, 2);
+    assert.equal(device.opened, false);
+});
+
+test('a silent mailbox after power off ends the session without another START1', async t => {
+    const {device, tick} = fixture(t);
+    const rom = await WebRom.open();
+    device.probe = view => {if (device.starts === 1) respond(view);};
+    const pending = rom.step(POWER_OFF_RESCUE, 1, CHIP);
+    await tick(20);
+    const probe = t.mock.method(device, 'transferIn', () => new Promise(() => {}));
+    await tick(499);
+    assert.equal(probe.mock.callCount(), 0);
+    await tick(1);
+    assert.equal(probe.mock.callCount(), 1);
+    await tick(5000);
+    assert.equal((await pending).erased, 0);
+    assert.equal(device.opened, false);
+    await assert.rejects(rom.step(POWER_OFF_RESCUE, 1, CHIP), /timed out/);
+    assert.equal(device.starts, 2);
 });
 
 test('a sparse read cannot report a correction outside its packed payload', async t => {

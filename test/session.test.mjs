@@ -10,7 +10,8 @@ import {DEC, JUL, SPL_PROFILES} from '../src/disc.mjs';
 import {patchSpl} from '../src/selector.mjs';
 import {crc32, validateImage} from '../src/image.mjs';
 import {Session, positions} from '../src/session.mjs';
-import {BASE, ENTRY, READBACK, READ_RESCUE, SCAN_RESCUE, WRITE_RESCUE, REBOOT_RESCUE} from '../src/usb.mjs';
+import {BASE, ENTRY, READBACK, READ_RESCUE, SCAN_RESCUE, WRITE_RESCUE, REBOOT_RESCUE,
+    MASK_ROM_RESCUE, POWER_OFF_RESCUE} from '../src/usb.mjs';
 import {validateUbi} from '../src/ubi.mjs';
 import {ubiFixture} from './ubi-fixture.mjs';
 import {filesystem} from './filesystem.mjs';
@@ -48,7 +49,7 @@ class Model {
     bad = new Set();
     blocks = new Map();
     batch = new Uint8Array(8 * BLOCK);
-    reboots = 0;
+    action;
     setFlag(flag) {
         this.flag = flag;
         this.blocks.set(1368, record(flag).slice(0, BLOCK));
@@ -66,13 +67,13 @@ class Model {
     async step(command, index, chip) {
         const flag = this.flag;
         assert.equal(chip, this.reads.length ? this.chip : 0);
-        assert.equal(this.reboots, 0);
+        assert.equal(this.action, undefined);
         let pb = 0;
         if (command !== WRITE_RESCUE) assert.equal(this.probe, 'reader');
-        if (command === REBOOT_RESCUE) {
+        if ([REBOOT_RESCUE, MASK_ROM_RESCUE, POWER_OFF_RESCUE].includes(command)) {
             assert.equal(index, flag);
-            ++this.reboots;
-            this.onReboot?.();
+            this.action = command;
+            this.onAction?.();
         } else if (command === SCAN_RESCUE) {
             assert.ok(groups[index]);
             this.scans.push(index);
@@ -153,7 +154,7 @@ function setup(targets, extra = {}) {
     Object.assign(images, extra);
     const files = Object.fromEntries(Object.entries(images).map(([k, v]) => [k, {size: v.length, sha256: hex(v)}]));
     if (images.mac) files.mac.currentSha256 = hex(record(4));
-    const request = {targets, files, reboot: true, pins: {}};
+    const request = {targets, files, afterFlash: 'reboot', pins: {}};
     const programs = Object.fromEntries(['ddr', 'reader', ...targets].map(k => [k, k]));
     const kit = {request, programs, images, splProfiles: [dec.profile, jul.profile],
         otaFlag: images.ota && validateImage('ota', images.ota), minimumPebs: images.userdata && validateUbi(images.userdata)};
@@ -221,7 +222,7 @@ test('backups capture the old image, not its replacement, and never extend the w
     assert.deepEqual(device.writes, [65, BOOT]);
     assert.deepEqual(device.blocks.get(263), image(9));
     assert.equal(result.verified, true);
-    assert.equal(device.reboots, 1);
+    assert.equal(device.action, REBOOT_RESCUE);
 });
 
 for (const fault of ['full', 'recovery.mtd', 'manifest.json']) test(`backup failure (${fault}) blocks all erases`, async t => {
@@ -233,7 +234,7 @@ for (const fault of ['full', 'recovery.mtd', 'manifest.json']) test(`backup fail
     await assert.rejects(session.run(), reason[fault]);
     assert.equal(session.mayHaveWritten, false);
     assert.deepEqual(device.writes, []);
-    assert.equal(device.reboots, 0);
+    assert.equal(device.action, undefined);
 });
 
 function recoverySetup(save, selector, path = process.env.SPL_STOCK) {
@@ -273,14 +274,14 @@ test('Recovery alone preserves recognized stock streams before writing, without 
     assert.deepEqual(device.writes, [65, 0]);
     assert.deepEqual(device.blocks.get(66), image(22));
     assert.equal(device.flag, 3);
-    assert.equal(device.reboots, 1);
+    assert.equal(device.action, REBOOT_RESCUE);
 });
 
 test('a failed local backup stops before either Recovery erase', async () => {
     const {device, session} = recoverySetup(async () => { throw new Error('No storage'); });
     await assert.rejects(session.run(), /No storage/);
     assert.deepEqual(device.writes, []);
-    assert.equal(device.reboots, 0);
+    assert.equal(device.action, undefined);
 });
 
 const full = ['recovery', 'recoveryKernel', 'mainos', 'mainKernel', 'spl'];
@@ -303,7 +304,7 @@ for (const [profile, path] of [[DEC, process.env.SPL_STOCK_DEC], [JUL, process.e
         assert.equal(hex(flashed), profile.custom);
         assert.equal(kit.request.files.spl, undefined);
         delete kit.images.spl;
-        device.reboots = 0;
+        device.action = undefined;
         device.reads = [];
         const second = new Session(device, kit, () => {}, () => {}, () => assert.fail('No stock files remain'));
         assert.equal((await second.run()).writtenBlocks, 0);
@@ -350,7 +351,7 @@ test('a bad independent Recovery readback forbids a custom SPL write or reboot',
     device.onRead = index => {if (index === 0 && device.writes.includes(0)) device.blocks.get(0)[7] ^= 1;};
     await assert.rejects(session.run(), /independent/);
     assert.deepEqual(device.writes, [65, 0]);
-    assert.equal(device.reboots, 0);
+    assert.equal(device.action, undefined);
 });
 
 for (const includeMainOS of [false, true]) test(`SDCR scoped factory rescue: MainOS=${includeMainOS}`, async () => {
@@ -362,7 +363,7 @@ for (const includeMainOS of [false, true]) test(`SDCR scoped factory rescue: Mai
     const result = await session.run();
     assert.deepEqual(device.writes, includeMainOS ? [64, 0, 344, 280, BOOT] : [64, 0, BOOT]);
     assert.equal(result.writtenBlocks, device.writes.length);
-    assert.equal(device.reboots, 1);
+    assert.equal(device.action, REBOOT_RESCUE);
     assert.deepEqual(device.blocks.get(263), image(9));
     assert.deepEqual(device.blocks.get(1367), image(10));
     assert.equal(device.reads.filter(i => i === 344).length, includeMainOS ? 2 : 0);
@@ -381,14 +382,14 @@ test('all eight partitions, disjoint writers, retained markers and selector tran
     assert.ok(device.writes.indexOf(1385) > device.writes.indexOf(2047));
     assert.equal(device.flag, 3);
     assert.equal(result.verified, true);
-    assert.equal(device.reboots, 1);
+    assert.equal(device.action, REBOOT_RESCUE);
     assert.deepEqual(device.blocks.get(BOOT), kit.images.spl.slice(0, BLOCK));
     assert.deepEqual(device.blocks.get(1376), kit.images.mac.slice(0, BLOCK));
 });
 
 for (const key of Object.keys(bounds)) test(`isolated ${key} cannot change another partition`, async () => {
     const {device, kit, session} = setup([key]);
-    kit.request.reboot = false;
+    kit.request.afterFlash = null;
     const [start, end] = bounds[key];
     if (key === 'mainos' || key === 'ota') device.blocks.set(280, kernel(3));
     if (key === 'recovery') device.blocks.set(0, kernel(3));
@@ -402,7 +403,8 @@ for (const key of Object.keys(bounds)) test(`isolated ${key} cannot change anoth
     assert.ok(device.writes.includes(start));
     assert.ok(device.writes.every(i => i >= start && i < end));
     assert.equal(result.rebootRequested, false);
-    assert.equal(device.reboots, 0);
+    assert.equal(result.afterFlash, null);
+    assert.equal(device.action, undefined);
 });
 
 test('erased selector is repaired and verified before other writers can run', async () => {
@@ -518,7 +520,7 @@ test('already matching images are read twice and never rewritten', async () => {
     assert.equal((await session.run()).writtenBlocks, 0);
     assert.equal(device.reads.filter(i => i === 344).length, 2);
     assert.deepEqual(device.writes, []);
-    assert.equal(device.reboots, 1);
+    assert.equal(device.action, REBOOT_RESCUE);
 });
 
 for (const [label, fault, message] of [
@@ -545,7 +547,7 @@ for (const [label, fault, message] of [
     fault(device, kit);
     await assert.rejects(session.run(), message);
     assert.equal(session.mayHaveWritten, false);
-    assert.equal(device.reboots, 0);
+    assert.equal(device.action, undefined);
     assert.deepEqual(device.writes, []);
 });
 
@@ -554,9 +556,11 @@ for (const [key, inject, reason] of [
     ['mac', d => d.bad.add(1382), /fixed/], ['mac', d => d.blocks.set(1376, image(1)), /authorized/],
     ['userdata', d => {for (let i = 1384; i < 2040; ++i) d.bad.add(i);}, /reserves/],
 ]) test(`${key} ${reason} preflight failure stops the entire multi-target plan`, async () => {
-    const {device, session} = setup([...full, key]);
+    const {device, kit, session} = setup([...full, key]);
+    kit.request.afterFlash = 'poweroff';
     inject(device);
     await assert.rejects(session.run(), reason);
+    assert.equal(device.action, undefined);
     assert.deepEqual(device.writes, []);
 });
 
@@ -607,8 +611,9 @@ for (const [label, inject, reason] of [
     ['map change after erase', d => d.onWrite = () => d.bad.add(9), /map changed/],
     ['final independent read', d => d.onRead = i => {if (i === 344 && d.writes.includes(i)) d.blocks.set(i, image(2));}, /independent/],
     ['late SPL drift', d => d.onRead = i => {if (i === BOOT && d.writes.length) d.blocks.get(BOOT)[5] ^= 1;}, /SPL changed/],
-]) test(`${label} cannot advance to SPL, reboot or replay`, async () => {
-    const {device, session} = setup(full);
+]) test(`${label} cannot advance to SPL, final action or replay`, async () => {
+    const {device, kit, session} = setup(full);
+    kit.request.afterFlash = 'maskrom';
     inject(device);
     await assert.rejects(session.run(), reason);
     assert.equal(session.mayHaveWritten, true);
@@ -616,13 +621,33 @@ for (const [label, inject, reason] of [
     await assert.rejects(session.run(), /already used/);
     assert.ok(!device.writes.includes(BOOT));
     assert.equal(device.writes.filter(i => i === 64).length, 1);
-    assert.equal(device.reboots, 0);
+    assert.equal(device.action, undefined);
 });
 
-test('lost reboot acknowledgement cannot turn verified data into an uncertain write', async () => {
-    const {device, session} = setup(full);
-    device.onReboot = () => {throw new Error('reboot acknowledgement');};
-    await assert.rejects(session.run(), /acknowledgement/);
-    assert.equal(session.verified, true);
-    assert.equal(device.reboots, 1);
-});
+for (const [afterFlash, command] of [['reboot', REBOOT_RESCUE], ['maskrom', MASK_ROM_RESCUE], ['poweroff', POWER_OFF_RESCUE]]) {
+    test(`${afterFlash} follows the last SPL readback and preserves the boot selector`, async () => {
+        const {device, session, kit} = setup(['spl']);
+        device.setFlag(3);
+        kit.request.afterFlash = afterFlash;
+        device.onAction = () => {
+            assert.equal(session.verified, true);
+            assert.equal(device.reads.at(-1), BOOT + 15);
+        };
+        const result = await session.run();
+        assert.equal(result.afterFlash, afterFlash);
+        assert.equal(result.rebootRequested, afterFlash === 'reboot');
+        assert.equal(device.action, command);
+        assert.deepEqual(device.writes, [BOOT]);
+        assert.equal(device.flag, 3);
+    });
+
+    test(`failed ${afterFlash} cannot turn verified data into an uncertain write or trigger a fallback`, async () => {
+        const {device, session, kit} = setup(['spl']);
+        kit.request.afterFlash = afterFlash;
+        device.onAction = () => {throw new Error('lost acknowledgement');};
+        await assert.rejects(session.run(), /acknowledgement/);
+        assert.equal(session.verified, true);
+        assert.equal(device.action, command);
+        await assert.rejects(session.run(), /already used/);
+    });
+}
