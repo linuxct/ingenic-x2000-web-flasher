@@ -117,9 +117,10 @@ static int rtc_write(u32 offset, u32 value) {
     return rtc_wait(RTCCR, WRDY);
 }
 
-/* Powering off cuts USB before an ACK could be read. Bind the second
+/* Shutdown can cut USB before the host reads an ACK. Bind the second
  * START1 to the acknowledged request and invalidate it on any invocation.
  * Nonzero initializer: the SRAM loader has no BSS initialization. */
+#define POWER_LATCHED 0x31525750u /* PWR1: RTC drives PWRON low */
 static volatile struct { u32 armed, nonce, id, flag; } shutdown = {.flag = ~0u};
 
 static int usb_finish(u32 command) {
@@ -143,7 +144,15 @@ static void usb_commit_shutdown(void) {
     __asm__ volatile("sync" ::: "memory");
     /* DISC 2.73 jz_hibernate: 1 s wake debounce, 125 ms reset hold,
      * clear wake status, disable alarm wake and request RTC power down. */
-    if (!valid || !rtc_write(0x24, 0x7fe0) || !rtc_write(0x28, 0x800) ||
-        !rtc_write(0x30, 0) || !rtc_write(0x2c, 0) || !rtc_write(0, r32(RTCCR) | 1)) return;
-    rtc_write(0x20, 1);
+    if (!valid || !rtc_wait(RTCCR, WRDY)) return;
+    /* HCR.PD freezes the RTC controls (X2000 §25.5.5). USB can keep the
+     * DISC running with PWRON already low. Do not write a frozen RTC. */
+    if (!(r32(RTC_BASE + 0x20) & 1)) {
+        if (!rtc_write(0x24, 0x7fe0) || !rtc_write(0x28, 0x800) ||
+            !rtc_write(0x30, 0) || !rtc_write(0x2c, 0) || !rtc_write(0, r32(RTCCR) | 1) ||
+            !rtc_write(0x20, 1) || !(r32(RTC_BASE + 0x20) & 1)) return;
+    }
+    M->error = OK;
+    __asm__ volatile("sync" ::: "memory");
+    M->magic = POWER_LATCHED;
 }

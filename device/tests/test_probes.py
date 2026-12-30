@@ -146,12 +146,16 @@ class Probes(unittest.TestCase):
             self.no_unlock(b)
 
     def test_shutdown_needs_matching_ack_and_is_not_replayable(self):
-        for fault in ('', 'nonce', 'command', 'clock', 'write-enable'):
+        for fault in ('', 'nonce', 'command', 'clock', 'write-enable', 'latch', 'usb-power'):
             b = Board()
             writes = []
             def read(uc, off, size, data):
                 if off == 0:
                     return 0 if fault == 'clock' else 0x80
+                if off == 0x20:
+                    if fault == 'usb-power':
+                        return 1
+                    return 0 if fault == 'latch' else dict(writes).get(off, 0)
                 self.assertEqual(off, 0x3c)
                 return 0 if fault == 'write-enable' else 1 << 31
 
@@ -169,7 +173,11 @@ class Probes(unittest.TestCase):
             b.start()
             b.start()
             expected = [(0x24, 0x7fe0), (0x28, 0x800), (0x30, 0), (0x2c, 0), (0, 0x81), (0x20, 1)]
-            self.assertEqual(writes, [] if fault else expected)
+            self.assertEqual(writes, expected if fault in ('', 'latch') else [])
+            latched = fault in ('', 'usb-power')
+            self.assertEqual(bytes(b.uc.mem_read(MAIL, 4)), b'PWR1' if latched else b'DON1')
+            if fault == 'latch':
+                self.assertEqual(b.uc.mem_read(MAIL + 48, 4), struct.pack('<I', 35))
             self.assertFalse(b.watchdog)
             self.no_unlock(b)
 

@@ -90,7 +90,7 @@ You can also enter Mask ROM from SDCR’s **Reboot** menu with USB connected. Li
 
 **After verification:** `createFlasher`, `createStockRescue` and `createRecoveryInstall` accept an optional `afterFlash`:
 - `'reboot'` (default): boot normally, usually MainOS. An existing boot selector can override that.
-- `'poweroff'`: request shutdown.
+- `'poweroff'`: request shutdown. USB may keep the Disc powered. Tell the user to unplug it after verification and hold Power if the backlight stays on.
 - `'maskrom'`: restart into a fresh Mask ROM USB session. Select the device again for another job.
 
 None of these choices adds a partition or changes the OTA selector. The legacy `reboot: true` requests normal boot; `reboot: false` sends no final command and leaves the current Mask ROM session in place. Do not combine `reboot` with `afterFlash`.

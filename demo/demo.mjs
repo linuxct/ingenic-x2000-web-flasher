@@ -201,7 +201,8 @@ flash.onclick = async () => {
         });
         const verified = result.writtenBlocks ? `Verified. ${result.writtenBlocks} blocks written.` :
             'Everything matched. No blocks written.';
-        status.textContent = `${verified} ${request} requested.`;
+        status.textContent = `${verified} ${request} requested.` +
+            (result.afterFlash === 'poweroff' ? ' Unplug USB now. If the Disc stays on, hold Power until the backlight turns off.' : '');
     } catch (error) {
         if (error.cancelled) {
             status.textContent = 'No device selected. Nothing written.';

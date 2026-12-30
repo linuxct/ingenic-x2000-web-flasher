@@ -293,8 +293,24 @@ test('power off commits only by a second START1 over the validated mailbox', asy
     assert.equal(device.opened, false);
 });
 
+test('USB power can remain after an exact RTC shutdown latch acknowledgement', async t => {
+    const {device, tick} = fixture(t);
+    const rom = await WebRom.open();
+    device.probe = view => device.starts === 1 ? respond(view) : view.setUint32(0, 0x31525750, true);
+    const pending = rom.step(POWER_OFF_RESCUE, 1, CHIP);
+    await tick(20);
+    await tick(500);
+    assert.equal((await pending).flag, 1);
+    assert.equal(device.starts, 2);
+    await rom.close();
+});
+
 for (const [label, fault, reason] of [
     ['still responsive', () => {}, /still responds/],
+    ['stale RTC latch', view => {
+        view.setUint32(0, 0x31525750, true);
+        view.setUint32(4, ~view.getUint32(4, true), true);
+    }, /Changed power off/],
     ['refused shutdown', view => view.setUint32(48, 35, true), /Power off failed/],
     ['control error', () => {throw new DOMException('Control failed', 'NetworkError');}, /Control failed/],
     ['short status read', (_, d) => {d.transferIn = async () => incoming(new Uint8Array(63));}, /short USB read/],

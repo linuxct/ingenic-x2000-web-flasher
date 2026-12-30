@@ -8,7 +8,7 @@ export const MASK_ROM_RESCUE = 0x52534355, POWER_OFF_RESCUE = 0x52534350;
 const isFinal = command => command === REBOOT_RESCUE || command === MASK_ROM_RESCUE || command === POWER_OFF_RESCUE;
 const INCOMING = 0xa0600000, BLOCK = 128 << 10, BOOT = 264, MAIN = 280, END = 2048;
 const SRAM_END = 0xb2404000, CHUNK = 16 << 10;
-const REQUEST = 0x31514552, DONE = 0x314e4f44, MESSAGE = 64;
+const REQUEST = 0x31514552, DONE = 0x314e4f44, POWER_LATCHED = 0x31525750, MESSAGE = 64;
 const PLAY = 1 << 15, KEYS = 7 << 13;
 const FLAGS = ['', 'ota:kernel', 'ota:kernel2', 'ota:backup', 'erased'];
 const DISC = {vendorId: 0xa108, productId: 0xeaef};
@@ -254,14 +254,22 @@ export class WebRom {
         return this.#run(() => this.#transfer(INCOMING, bytes));
     }
 
-    async #commitPowerOff(args) {
+    async #commitPowerOff(args, prepared) {
         // Only a validated PREPARE reply authorizes re-entering the reader.
         // Leave that exact mailbox in place; never replay a lost START1.
         this.signal.throwIfAborted();
         try {
             await this.#control(4, ENTRY);
             await this.#wait(null, 500);
-            reply(await this.#read(BASE, MESSAGE), args);
+            const status = await this.#read(BASE, MESSAGE);
+            // VBUS can keep the board powered with the RTC shutdown pin low.
+            // Accept only an explicit latch indication on the same reply.
+            if (new DataView(status.buffer, status.byteOffset).getUint32(0, true) === POWER_LATCHED) {
+                if (!status.every((byte, i) => i < 4 || byte === prepared[i]))
+                    throw new Error('Changed power off acknowledgement');
+                return;
+            }
+            reply(status, args);
         } catch (error) {
             // Only loss of the device or a timeout *after* requesting power
             // off is expected. Neither proves that the player powered down.
@@ -285,8 +293,9 @@ export class WebRom {
         const delay = isFinal(command) ? 20 : command === SCAN_RESCUE ? 600 :
             command === READ_RESCUE ? 120 : index === BOOT ? 2000 : 250;
         await this.#wait(null, delay);
-        const status = reply(await this.#read(BASE, MESSAGE), args);
-        if (command === POWER_OFF_RESCUE) await this.#commitPowerOff(args);
+        const response = await this.#read(BASE, MESSAGE);
+        const status = reply(response, args);
+        if (command === POWER_OFF_RESCUE) await this.#commitPowerOff(args, response);
         return status;
     }
 
