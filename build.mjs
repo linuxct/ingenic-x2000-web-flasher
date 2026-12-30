@@ -3,6 +3,7 @@ import {build} from 'esbuild';
 import {readFile, mkdir, copyFile, writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {DDR, JUL, SELECTOR_SIZE, SELECTOR_SHA256, SLOTS, FACTORY_KEYS} from './src/disc.mjs';
+import {kernelCoverage} from './src/plan.mjs';
 
 // Distributor builds contain only the authorized writers. Neither the page
 // nor a firmware server can supply a writer or change the embedded policy.
@@ -15,7 +16,8 @@ function identity(row, keys, extra = []) {
     const profile = {};
     for (const key of keys) {
         const {sha256, size} = row[key];
-        if (!Number.isSafeInteger(size) || size <= 0 || !/^[a-f0-9]{64}$/.test(sha256) ||
+        if (Object.hasOwn(row[key], 'nandIds') || !Number.isSafeInteger(size) || size <= 0 ||
+            typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256) ||
             (key === 'spl' ? sha256 !== JUL.stock || size !== 2 << 20 : size > SLOTS[key].limit))
             throw new Error(`Invalid ${key} identity`);
         profile[key] = {sha256, size};
@@ -31,7 +33,9 @@ if (args.length) {
     const rows = JSON.parse(await readFile(args[1], 'utf8'));
     if (!Array.isArray(rows) || !rows.length) throw new Error('Missing verified profiles');
     for (const row of rows) {
-        const profile = recovery ? identity(row, pair, ['stock', 'selector']) : identity(row, FACTORY_KEYS);
+        const profile = recovery ? identity(row, pair, ['stock', 'selector', 'nandIds']) :
+            identity(row, FACTORY_KEYS, ['nandIds']);
+        if (Object.hasOwn(row, 'nandIds')) profile.nandIds = kernelCoverage(row, recovery);
         if (recovery) {
             profile.stock = identity(row.stock, pair);
             const patch = Buffer.from(row.selector, 'base64');

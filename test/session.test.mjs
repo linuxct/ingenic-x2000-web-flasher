@@ -129,14 +129,14 @@ class Model {
 
 // No firmware in public CI. The private kit substitutes only the two pairs
 // of complete identities; interrupted states always use the reviewed table.
-function modelSpl(date, value) {
+function modelSpl({date, bit}, value) {
     const stock = new Uint8Array(16 * BLOCK).fill(255);
     stock.fill(value, 0, 0x6000);
     const custom = stock.slice();
     custom[0x2940] ^= 1;
-    return {stock, custom, profile: {date, stock: hex(stock), custom: hex(custom)}};
+    return {stock, custom, profile: {date, bit, stock: hex(stock), custom: hex(custom)}};
 }
-const dec = modelSpl(DEC.date, 1), jul = modelSpl(JUL.date, 2);
+const dec = modelSpl(DEC, 1), jul = modelSpl(JUL, 2);
 
 function setup(targets, extra = {}) {
     const device = new Model();
@@ -284,8 +284,115 @@ test('a failed local backup stops before either Recovery erase', async () => {
     assert.equal(device.action, undefined);
 });
 
+// Independent bit-at-a-time ROM checksum to reseal privately supplied
+// examples, including lookalikes whose CRCs are valid but layout is not.
+function reseal(first) {
+    function checksum(start, end) {
+        let crc = 0;
+        for (let i = start; i < end; i++) for (let bit = 7; bit >= 0; --bit) {
+            const feedback = (crc >> 6) ^ ((first[i] >> bit) & 1);
+            crc = ((crc << 1) & 127) ^ (feedback ? 9 : 0);
+        }
+        return crc;
+    }
+    first[9] = checksum(0x800, first[12] | first[13] << 8);
+    first[14] = checksum(0x100, 0x200);
+    first[15] = checksum(0, 15);
+}
+
+function thirdParty(path) {
+    const first = Uint8Array.from(readFileSync(path).subarray(0, BLOCK));
+    first[0x1900] ^= 1; // deliberately outside SDCR's selector patch window
+    reseal(first);
+    return first;
+}
+
 const full = ['recovery', 'recoveryKernel', 'mainos', 'mainKernel', 'spl'];
 for (const [profile, path] of [[DEC, process.env.SPL_STOCK_DEC], [JUL, process.env.SPL_STOCK]]) {
+    const stock = {skip: !path};
+    test(`third-party ${profile.date} survives generic and stock pair installs`, stock, async () => {
+        const boot = thirdParty(path);
+        for (const rescue of [false, true]) {
+            const {device, kit, session, reports} = setup(rescue ? full.slice(0, 4) : ['mainos']);
+            kit.splProfiles = SPL_PROFILES;
+            kit.request.rescue = rescue;
+            device.chip = profile === JUL ? 0xe5b2 : 0xc892;
+            device.blocks.set(BOOT, boot);
+            device.blocks.set(280, kernel(3));
+            await session.run();
+            assert.deepEqual(device.writes, rescue ? [64, 0, 344, 280] : [344]);
+            assert.equal(hex(device.blocks.get(BOOT)), hex(boot));
+            assert.match(reports.at(-1), /third-party \(preserved\)/);
+            assert.equal(device.reads.at(-1), BOOT + 15);
+        }
+    });
+
+    test(`third-party ${profile.date} permits backed-up SDCR Recovery only, never a selector patch`, stock, async () => {
+        const boot = thirdParty(path);
+        for (const includeSPL of [false, true]) {
+            let saved;
+            const selector = includeSPL ? new Uint8Array(204) : undefined;
+            const {device, kit, session} = recoverySetup(parts => {saved = parts;}, selector, path);
+            kit.splProfiles = SPL_PROFILES;
+            device.blocks.set(BOOT, boot);
+            if (includeSPL) {
+                await assert.rejects(session.run(), /Unknown SPL/);
+                assert.deepEqual(device.writes, []);
+                assert.equal(saved, undefined);
+            } else {
+                await session.run();
+                assert.deepEqual(Object.keys(saved).sort(), ['recovery', 'recoveryKernel']);
+                assert.deepEqual(device.writes, [65, 0]);
+            }
+        }
+    });
+
+    test(`third-party ${profile.date} cannot authorize SPL, OTA, Userdata or MAC writes`, stock, async () => {
+        const boot = thirdParty(path);
+        const target = new Uint8Array(readFileSync(path));
+        for (const key of ['spl', 'ota', 'userdata', 'mac']) {
+            const {device, kit, session} = setup(['recovery', 'recoveryKernel', key], key === 'spl' ? {spl: target} : {});
+            kit.splProfiles = SPL_PROFILES;
+            device.blocks.set(BOOT, boot);
+            await assert.rejects(session.run(), /Unknown SPL/);
+            assert.deepEqual(device.writes, []);
+        }
+        target.set(boot);
+        assert.throws(() => validateImage('spl', target), /Unsupported/);
+    });
+
+    test(`third-party ${profile.date} rejects damaged ROM CRCs, false signatures and resealed layout changes`, stock, async () => {
+        const boot = thirdParty(path);
+        for (const offset of [9, 15, 0x1901, 0x100, 0x7ff, 0x3809, 0x3833, 0x3e50, profile.end, 0x5800, BLOCK - 1, 12]) {
+            const {device, kit, session} = setup(['mainos', 'mainKernel']);
+            const bad = boot.slice();
+            bad[offset] ^= 1;
+            if (offset !== 9 && offset !== 15 && offset !== 0x1901) reseal(bad);
+            kit.splProfiles = SPL_PROFILES;
+            device.blocks.set(BOOT, bad);
+            await assert.rejects(session.run(), /Unknown SPL/);
+            assert.deepEqual(device.writes, []);
+        }
+    });
+
+    test(`third-party ${profile.date} must remain unchanged before erase and at final readback`, stock, async () => {
+        for (const late of [false, true]) {
+            const {device, kit, session} = setup(['recovery', 'recoveryKernel']);
+            kit.splProfiles = SPL_PROFILES;
+            device.blocks.set(BOOT, thirdParty(path));
+            const change = () => {
+                const first = device.blocks.get(BOOT);
+                first[0x1903] ^= 1;
+                reseal(first);
+            };
+            if (late) device.onWrite = i => {if (!i) change();};
+            else device.onRead = i => {if (i === 64) change();};
+            await assert.rejects(session.run(), /SPL changed/);
+            assert.deepEqual(device.writes, late ? [64, 0] : []);
+            assert.equal(device.action, undefined);
+        }
+    });
+
     const fixtures = {skip: !(process.env.SPL_SELECTOR && path)};
     test(`host patches ${profile.date} in place, backs it up and skips all three images on rerun`, fixtures, async () => {
         let backup;
@@ -331,6 +438,72 @@ for (const [profile, path] of [[DEC, process.env.SPL_STOCK_DEC], [JUL, process.e
             }
         });
 }
+
+test('a December derivative on a July-only NAND is neither compatible nor repairable',
+    {skip: !(process.env.SPL_STOCK_DEC && process.env.SPL_STOCK)}, async () => {
+        const target = new Uint8Array(readFileSync(process.env.SPL_STOCK));
+        for (const includeSPL of [false, true]) {
+            const {device, kit, session} = setup(includeSPL ? full : full.slice(0, 4), includeSPL ? {spl: target} : {});
+            kit.request.rescue = true;
+            kit.splProfiles = SPL_PROFILES;
+            device.chip = 0xe5b2;
+            device.blocks.set(BOOT, thirdParty(process.env.SPL_STOCK_DEC));
+            await assert.rejects(session.run(), /Unknown SPL/);
+            assert.deepEqual(device.writes, []);
+        }
+    });
+
+test('kernel coverage gates selected pairs before even a repair-first boot erase', async () => {
+    for (const excluded of ['mainos', 'recovery']) {
+        const {device, kit, session} = setup(full);
+        device.chip = 0xe5b2;
+        device.blocks.set(BOOT, dec.stock.subarray(0, BLOCK));
+        kit.request.rescue = true;
+        kit.request.nandIds = {recovery: [device.chip], mainos: [device.chip], [excluded]: [0xc892]};
+        await assert.rejects(session.run(), new RegExp(`not supported by the selected ${excluded} kernel`));
+        assert.deepEqual(device.writes, []);
+    }
+    const {device, kit, session} = setup(['recovery', 'recoveryKernel']);
+    kit.request.rescue = true;
+    kit.request.nandIds = {recovery: [device.chip], mainos: [0xe5b2]};
+    await session.run();
+    assert.deepEqual(device.writes, [64, 0]);
+});
+
+test('SDCR Recovery-only coverage is independent of the installed SPL', async () => {
+    const {device, kit, session} = recoverySetup(() => assert.fail('Unexpected backup'));
+    kit.request.nandIds = {recovery: [0xe5b2]};
+    await assert.rejects(session.run(), /not supported by the selected recovery kernel/);
+    assert.deepEqual(device.writes, []);
+});
+
+test('a replacement hash cannot authorize unverified SPL bytes or advance other writers', async () => {
+    const {device, kit, session} = setup(full);
+    kit.images.spl = kit.images.spl.slice();
+    kit.images.spl[0x1900] ^= 1;
+    await assert.rejects(session.run(), /Unverified replacement SPL/);
+    assert.deepEqual(device.writes, []);
+});
+
+test('changing a verified boot image after identification invalidates the erase approval', async () => {
+    const {device, kit, session} = setup(['spl']);
+    kit.images.spl = kit.images.spl.slice();
+    device.onRead = i => {
+        if (i === BOOT && device.reads.length > 16) kit.images.spl[0x1900] ^= 1;
+    };
+    await assert.rejects(session.run(), /Image changed/);
+    assert.deepEqual(device.writes, []);
+    assert.equal(device.action, undefined);
+});
+
+test('factory keep-SPL cannot rescue a torn prefix, even with a matching stock kernel', async () => {
+    const {device, kit, session} = setup(['recovery', 'recoveryKernel']);
+    kit.request.rescue = true;
+    device.blocks.set(BOOT, blank);
+    device.blocks.set(0, kit.images.recoveryKernel);
+    await assert.rejects(session.run(), /Interrupted SPL/);
+    assert.deepEqual(device.writes, []);
+});
 
 const hardwareInputs = {skip: !(process.env.SPL_SELECTOR && process.env.SPL_STOCK)};
 

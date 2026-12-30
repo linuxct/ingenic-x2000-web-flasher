@@ -155,9 +155,56 @@ test('Recovery profile binds both images, forbids extra targets and requires exp
     assert.throws(() => recoveryPlan({images, includeSPL: false}, profiles), /mixed/);
 });
 
-test('rejects mixed releases, never implicitly upgrades partial stock rescue to full', () => {
-    const images = {spl: {...manifest(), sha256: JUL.stock, size: 2 << 20}, recovery: manifest(),
+function factoryImages() {
+    return {spl: {...manifest(), sha256: JUL.stock, size: 2 << 20}, recovery: manifest(),
         recoveryKernel: {...manifest(), size: 1 << 20}, mainos: manifest(), mainKernel: {...manifest(), size: 1 << 20}};
+}
+
+test('keeping SPL excludes both its writer and its download; unselected MainOS cannot supply rescue evidence', () => {
+    const images = factoryImages();
+    const profiles = [structuredClone(images)];
+    for (const includeMainOS of [false, true]) {
+        const keep = plan({images, includeMainOS, includeSPL: false}, profiles);
+        const targets = includeMainOS ? ['recovery', 'recoveryKernel', 'mainos', 'mainKernel'] : ['recovery', 'recoveryKernel'];
+        assert.deepEqual(keep.targets, targets);
+        assert.equal(keep.downloadBytes, targets.reduce((n, k) => n + images[k].size, 0));
+        assert.deepEqual(Object.keys(keep.files).sort(), targets.slice().sort());
+        const replace = plan({images, includeMainOS, includeSPL: true}, profiles);
+        assert.deepEqual(replace.targets, [...targets, 'spl']);
+        assert.deepEqual(plan({images, includeMainOS}, profiles).targets, replace.targets);
+    }
+    for (const includeSPL of [null, 0, 'false', undefined])
+        assert.throws(() => plan({images, includeMainOS: true, includeSPL}, profiles), /boolean/);
+    images.spl.sha256 = DEC.stock;
+    assert.throws(() => plan({images, includeMainOS: false, includeSPL: false}, profiles), /mixed stock/);
+    assert.throws(() => createFlasher({images, includeSPL: false}), /Unexpected/);
+});
+
+test('only embedded, release-matched kernel coverage may constrain a plan', () => {
+    const images = factoryImages();
+    const nandIds = {recovery: [0xc892], mainos: [0xc8d2, 0xc892]};
+    const pair = {recovery: images.recovery, recoveryKernel: images.recoveryKernel};
+    const install = ids => recoveryPlan({images: pair, includeSPL: false}, [{...pair, stock: {}, nandIds: ids}]);
+    const rescue = ids => plan({images, includeMainOS: true}, [{...images, nandIds: ids}]);
+    assert.deepEqual(rescue(nandIds).nandIds, nandIds);
+    assert.deepEqual(install({recovery: nandIds.recovery}).nandIds, {recovery: [0xc892]});
+    for (const bad of [null, undefined, {}, [0xc892], {mainos: [0xc892]}, {...nandIds, spl: [0xc892]}]) {
+        assert.throws(() => install(bad), /nandIds/);
+        assert.throws(() => rescue(bad), /nandIds/);
+    }
+    assert.throws(() => install(nandIds), /nandIds/);
+    assert.throws(() => rescue({recovery: [0xc892]}), /nandIds/);
+    for (const ids of [[], 'c892', ['51346'], [0xc892, 0xc892], [0xc892, 0x1234], [1.5], Array(1)]) {
+        assert.throws(() => install({recovery: ids}), /nandIds/);
+        assert.throws(() => rescue({...nandIds, mainos: ids}), /nandIds/);
+    }
+    for (const input of [{images, nandIds}, {images: {...images, nandIds}},
+        {images: {...images, recoveryKernel: {...images.recoveryKernel, nandIds}}}])
+        assert.throws(() => plan({...input, includeMainOS: false}, [images]), /Unexpected/);
+});
+
+test('rejects mixed releases, never implicitly upgrades partial stock rescue to full', () => {
+    const images = factoryImages();
     const profiles = [structuredClone(images)];
     const partial = plan({images, includeMainOS: false, afterFlash: 'poweroff'}, profiles);
     assert.equal(partial.afterFlash, 'poweroff');

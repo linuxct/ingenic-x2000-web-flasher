@@ -2,6 +2,7 @@
 /* DISC RAM probes, derived from SDCR spl/{probe.c,recovery-usb.h,rescue-usb.h}.
  * The ROM runs one request at a time after the diskOS LPDDR3 bootstrap. */
 #include "nand.h"
+#include "boot-matrix.h"
 
 #if defined(PROBE_reader) + defined(PROBE_mainos) + defined(PROBE_mainKernel) + \
     defined(PROBE_recovery) + defined(PROBE_recoveryKernel) + defined(PROBE_stockSpl) + \
@@ -11,10 +12,10 @@
 
 struct chip {
     u16 id, ecc_bad;
-    u8 ecc_bits, cache_addr, two_plane;
+    u8 ecc_bits, cache_addr, two_plane, spl_mask;
 };
 static const struct chip CHIPS[] = {
-#define NAND(id, oob, strength, bits, bad, addr, planes) {id, bad, bits, addr, planes},
+#define NAND(id, oob, strength, bits, bad, addr, planes) {id, bad, bits, addr, planes, DISC_SPL_MASK(id)},
 #include "nand_profiles.h"
 #undef NAND
 };

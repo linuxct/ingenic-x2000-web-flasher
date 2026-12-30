@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import {BLOCK, SLOTS, JUL, SPL_PROFILES, splProfile, DDR, FACTORY_KEYS} from './disc.mjs';
+import {BLOCK, SLOTS, JUL, SPL_PROFILES, splProfile, DDR, FACTORY_KEYS, NAND_IDS} from './disc.mjs';
 import {digest, validateImage} from './image.mjs';
 import {validateUbi} from './ubi.mjs';
 
@@ -63,9 +63,26 @@ function finalAction(options) {
     return afterFlash;
 }
 
+// Only a distributor's embedded, identity-matched profile can narrow the
+// reviewed USB list. Legacy profiles have no per-kernel metadata.
+export function kernelCoverage(profile, recoveryOnly) {
+    if (!Object.hasOwn(profile, 'nandIds')) return;
+    const {nandIds} = profile;
+    const keys = recoveryOnly ? ['recovery'] : ['recovery', 'mainos'];
+    fields(nandIds, keys, 'nandIds');
+    for (const key of keys) {
+        const ids = nandIds[key];
+        if (!Object.hasOwn(nandIds, key) || !Array.isArray(ids) || !ids.length || ids.length > NAND_IDS.length ||
+            new Set(ids).size !== ids.length) throw new Error(`Invalid ${key} nandIds`);
+        for (const id of ids) if (!NAND_IDS.includes(id)) throw new Error(`Invalid ${key} nandIds`);
+    }
+    return nandIds;
+}
+
 export function plan(options, profiles) {
     const rescue = profiles !== undefined;
-    fields(options, ['images', rescue ? 'includeMainOS' : 'requires', 'reboot', 'afterFlash'], 'plan');
+    const scope = rescue ? ['includeMainOS', 'includeSPL'] : ['requires'];
+    fields(options, ['images', ...scope, 'reboot', 'afterFlash'], 'plan');
     const {images, requires = {}, includeMainOS} = options;
     const afterFlash = finalAction(options);
     fields(images, rescue ? FACTORY_KEYS : INSTALL, 'image');
@@ -76,16 +93,25 @@ export function plan(options, profiles) {
         if (files[key]) throw new Error(`${key} cannot be both required and overwritten`);
         pins[key] = descriptor(key, pin, true);
     }
+    let nandIds;
     if (rescue) {
-        if (files.spl?.sha256 !== JUL.stock || typeof includeMainOS !== 'boolean' || !profiles.some(row => FACTORY_KEYS.every(key =>
-            files[key]?.sha256 === row[key].sha256 && files[key].size === row[key].size)))
+        const includeSPL = Object.hasOwn(options, 'includeSPL') ? options.includeSPL : true;
+        if (typeof includeSPL !== 'boolean') throw new TypeError('includeSPL must be a boolean');
+        const profile = profiles.find(row => FACTORY_KEYS.every(key =>
+            files[key]?.sha256 === row[key].sha256 && files[key].size === row[key].size));
+        if (files.spl?.sha256 !== JUL.stock || typeof includeMainOS !== 'boolean' || !profile)
             throw new Error('Missing or mixed stock rescue profile');
-        // MainOS kernel is still read-only identity evidence for a torn SPL.
-        if (!includeMainOS) delete files.mainos;
+        nandIds = kernelCoverage(profile, false);
+        if (!includeSPL) delete files.spl;
+        if (!includeMainOS) {
+            delete files.mainos;
+            // Only a torn SPL rescue needs the unselected MainOS kernel as evidence.
+            if (!includeSPL) delete files.mainKernel;
+        }
     }
     const targets = INSTALL.filter(k => files[k] && !(rescue && !includeMainOS && k === 'mainKernel'));
     if (!targets.length) throw new Error('Select at least one partition');
-    return {files, pins, targets: Object.freeze(targets), afterFlash, rescue,
+    return {files, pins, targets: Object.freeze(targets), afterFlash, rescue, nandIds,
         downloadBytes: Object.values(files).reduce((sum, f) => sum + (f.file ? 0 : f.size), 0)};
 }
 
@@ -101,6 +127,7 @@ export function recoveryPlan(options, profiles, selector) {
         request.files[key]?.sha256 === row[key].sha256 && request.files[key].size === row[key].size));
     if (!profile || typeof includeSPL !== 'boolean') throw new Error('Missing or mixed Recovery profile');
     request.stock = profile.stock;
+    request.nandIds = kernelCoverage(profile, true);
     if (includeSPL) {
         request.selector = Uint8Array.from(atob(selector), c => c.charCodeAt(0));
         request.targets = Object.freeze([...request.targets, 'spl']);

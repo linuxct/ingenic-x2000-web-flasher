@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import {NAND_MATRIX} from './boot-matrix.mjs';
+
 // Probe indices, not raw NAND addresses. The first 16 physical blocks are
 // read-only except for block zero in the dedicated, digest-gated SPL writers.
 export const BLOCK = 128 << 10, BOOT = 264, MAIN = 280, BATCH = 8;
@@ -16,12 +18,12 @@ export const GROUP_END = new Map(Object.values(SLOTS).map(slot => [slot.group, s
 // SHA-256 of the entire 2 MiB boot partition, including the table and erased tail.
 // The same selector fits both layouts, but the code CRC covers different extents.
 export const DEC = Object.freeze({
-    date: '20251219', end: 0x40e4,
+    date: '20251219', end: 0x40e4, bit: 1,
     stock: '55653576e5fc4dbd680203f4250ecd77d249d37ed775377453ea2f164f263a27',
     custom: '89b8c943b1ea27a4e85262a3ae72ee77fb1d941253b64ba3a770b7619c01c2e0',
 });
 export const JUL = Object.freeze({
-    date: '20260724', end: 0x4114,
+    date: '20260724', end: 0x4114, bit: 2,
     stock: '3a3c248bacb69556cb8cb38e4a85414e81ef34fc9fdb506d23f3207dcd1719bc',
     custom: 'eaff1050385e78cc4f8a99294d0c8507b2def7dc49167d370a3135b095c0875a',
 });
@@ -32,9 +34,8 @@ export function splProfile(sha256, profiles = SPL_PROFILES) {
     return profiles.find(p => sha256 === p.stock || sha256 === p.custom);
 }
 export const DDR = '907f4c924d5d5a733e532cd07efec58f24baa566f104ab058f59686808579fb9';
-// READID entries also supported by the 256 MiB Linux SFC driver.
-export const JULY_ONLY_ID = 0xe5b2;
-export const NAND_IDS = Object.freeze([
-    0x0b12, 0x0bf2, 0x2c24, 0x9ca1, 0xa1e2, 0xa1e5, 0xba72, 0xc222, 0xc226, 0xc2a6,
-    0xc832, 0xc852, 0xc892, 0xc8b2, 0xc8d2, 0xc952, 0xcd72, 0xe522, 0xe572, JULY_ONLY_ID, 0xe5f2,
-]);
+// A reviewed USB reader may recognize a chip even if neither SPL boots it.
+export const NAND_IDS = Object.freeze(Object.keys(NAND_MATRIX).map(Number));
+export function splSupports(profile, chip) {
+    return Boolean(NAND_MATRIX[chip] & profile.bit);
+}

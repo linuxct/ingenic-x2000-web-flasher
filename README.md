@@ -34,7 +34,9 @@ A MainOS-only install checks the installed SPL but **never writes it**. The flas
 | 2025-12-19 | `55653576e5fc` | `89b8c943b1ea` | 20 of 21, excluding `E5B2` |
 | 2026-07-24 | `3a3c248bacb6` | `eaff1050385e` | All 21, including `E5B2` |
 
-You can patch or unpatch the same revision, or upgrade December to July. **July to December is blocked**, even when restoring a backup. Stock rescue uses only July stock. An unknown image isn't evidence of an interrupted write.
+You can patch or unpatch the same revision, or upgrade December to July. **July to December is blocked**, even when restoring a backup. A requested factory SPL restore uses July stock. An unknown image isn't evidence of an interrupted write.
+
+**Third-party SPLs:** A MainOS or Recovery install can leave a modified December or July SPL in place. The ROM checksums, build signature, boot header, NAND table, partition layout and erased tail must still match the supported family. This checks compatibility, not the behavior of third-party code. It never authorizes replacing or patching an unknown SPL, or writing the selector, calibration or userdata through this exception.
 
 To apply the SDCR shortcut in the browser, pass an original SPL and the [SDCR release](https://github.com/linuxct/snowsky-disc-custom-recovery/releases/latest) `custom-spl-patch.bin` as separate files:
 
@@ -129,7 +131,9 @@ npm run site -- public mainos=./rootfs.squashfs
 
 The last command generates a standalone website in a new directory. Pass multiple `key=path` arguments to publish a combination, e.g. `recovery=./recovery-rootfs.squashfs recoveryKernel=./recovery-kernel.bin`. Private MAC files are never packaged. Test over localhost before deploying.
 
-`npm run build -- --factory verified-profiles.json` builds a **stock-only** module for rescue distributors. Supply an array with all five `{size, sha256}` descriptors per release (`spl`, `mainKernel`, `mainos`, `recoveryKernel`, `recovery`) from a verified OTA pipeline. Use `createStockRescue({images, includeMainOS: false})` or `true`. This build has no generic installation mode. Without MainOS, its kernel is identity evidence only. See [SDCR's publisher](https://github.com/linuxct/snowsky-disc-custom-recovery/blob/main/web_rescue.py).
+`npm run build -- --factory verified-profiles.json` builds a **stock-only** module for rescue distributors. Supply an array with all five `{size, sha256}` descriptors per release (`spl`, `mainKernel`, `mainos`, `recoveryKernel`, `recovery`) from a verified OTA pipeline. `createStockRescue({images, includeMainOS: false, includeSPL: false})` restores only Recovery. Set `includeMainOS: true` to also restore MainOS. Omitting `includeSPL` selects the factory bootloader. If that replacement is unsafe, the job stops before the first erase instead of changing the selection.
+
+Add `nandIds: {recovery: [...], mainos: [...]}` to each **build** profile to restrict each pair to the numeric NAND IDs verified against its kernel. A Recovery installer profile uses only `nandIds.recovery`. These lists can narrow the built-in USB driver allowlist, not expand it. They come from the distributor’s build, not the page. See [SDCR’s publisher](https://github.com/linuxct/snowsky-disc-custom-recovery/blob/main/web_rescue.py).
 
 `npm run build -- --recovery verified-profiles.json` builds a **Recovery-only** installer. Each array entry pins `recovery` and `recoveryKernel` by `{size, sha256}`, the same two identities under `stock` for backups, and the reviewed 204-byte `selector` in base64. Only the Recovery writers and the custom SPL writer are included. `createRecoveryInstall({images, includeSPL})` accepts only that pair. The browser derives the optional custom SPL from the verified factory image read over USB. `flash({onBackup})` awaits durable storage of recognized originals before the first erase; reject the callback to abort. It receives `{recovery, recoveryKernel, spl}` entries as `{bytes, sha256}`, omitting non-stock and unselected files.
 

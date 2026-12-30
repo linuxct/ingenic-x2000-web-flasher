@@ -46,7 +46,7 @@ build/disc-sfc.c: build/sfc.c FORCE
 	@test -f $@ || sed 's/cdt(9, CDT_LINK(0, 2, 0)/cdt(9, CDT_LINK(0, 0, 0)/' $< > $@
 	@echo '452746c7c20b959905db4d6c7a5bff763d422ad8d1f44e5f1690ac97f59f2b9b  $@' | sha256sum -c -
 
-$(PROBES): boot-block.h interrupted.h build/sha256.h build/sha256.c
+$(PROBES): boot-block.h boot-matrix.h boot-layout.h interrupted.h build/sha256.h build/sha256.c
 $(WRITERS): writer.h
 build/reader.bin: reader.h disc-power.h
 build/reader.bin: INLINE_SFC := build/disc-sfc.c

@@ -4,14 +4,15 @@ import {sha256} from '@noble/hashes/sha2.js';
 import {bytesToHex} from '@noble/hashes/utils.js';
 import {BASE, ENTRY, READBACK, READ_RESCUE, REBOOT_RESCUE, MASK_ROM_RESCUE, POWER_OFF_RESCUE,
     SCAN_RESCUE, WRITE_RESCUE} from './usb.mjs';
-import {BLOCK, BATCH, BOOT, MAIN, SLOTS, GROUP_END, NAND_IDS, JULY_ONLY_ID, splProfile} from './disc.mjs';
+import {BLOCK, BATCH, BOOT, MAIN, SLOTS, GROUP_END, NAND_IDS, splProfile, splSupports} from './disc.mjs';
 import {INTERRUPTED} from './interrupted.mjs';
 import {digest, equal, kernelSize, validateImage} from './image.mjs';
 import {ubiBlock} from './ubi.mjs';
-import {patchSpl} from './selector.mjs';
+import {derivativeProfile, patchSpl} from './selector.mjs';
 import {PartitionBackup} from './backup.mjs';
 
 const BOOT_POSITIONS = Array.from({length: MAIN - BOOT}, (_, i) => BOOT + i);
+const PAIRS = [['recovery', 'recoveryKernel'], ['mainos', 'mainKernel']];
 const FLAGS = ['', 'MainOS', 'Recovery', 'Backup', 'erased'];
 const FINAL_ACTIONS = {
     reboot: [REBOOT_RESCUE, 'Images verified. Requesting reboot…'],
@@ -104,7 +105,7 @@ export class Session {
         const result = await this.#rom.step(command, index, this.#chip);
         if (!this.#chip) {
             if (command !== READ_RESCUE || index !== BOOT) throw new Error('Missing boot identity');
-            if (!NAND_IDS.includes(result.chip)) throw new Error(`NAND ${result.chip.toString(16)} not supported by the factory SPL`);
+            if (!NAND_IDS.includes(result.chip)) throw new Error(`NAND ${result.chip.toString(16)} not supported by USB`);
             this.#chip = result.chip;
             this.#flag = result.flag;
         }
@@ -201,27 +202,51 @@ export class Session {
         const {first, identity} = await this.#boot(this.#backup && request.targets.includes('spl'));
         this.#bootHash = sha256(first);
         const detail = bootDetail(this.#chip, identity);
+        if (request.nandIds) {
+            for (const [root, kernel] of PAIRS) {
+                if ((request.targets.includes(root) || request.targets.includes(kernel)) && !request.nandIds[root].includes(this.#chip))
+                    throw new Error(`NAND not supported by the selected ${root} kernel. ${detail}`);
+            }
+        }
         const installed = splProfile(identity, splProfiles);
-        const target = request.selector ? installed?.custom : request.files.spl?.sha256;
-        const repairFirst = this.#chip === JULY_ONLY_ID && installed === dec;
-        let state;
+        let target, replacement;
+        if (request.targets.includes('spl')) {
+            if (request.selector) {
+                replacement = installed;
+                target = installed?.custom;
+            } else {
+                if (images.spl?.length !== BOOT_POSITIONS.length * BLOCK) throw new Error('Invalid replacement SPL size');
+                target = digest(images.spl);
+                replacement = splProfile(target, splProfiles);
+                if (!replacement || target !== request.files.spl?.sha256) throw new Error('Unverified replacement SPL');
+            }
+        }
+        const repairFirst = installed && !splSupports(installed, this.#chip);
+        let state, derivative;
         if (installed) {
             state = `${installed.date} ${identity === installed.stock ? 'factory' : 'custom'}`;
-            if (repairFirst && (target !== jul.stock || this.#flag === 4))
-                throw new Error(`December SPL on E5B2 requires a July factory SPL upgrade and a valid boot selector. ${detail}`);
-            if (installed === jul && splProfile(target, splProfiles) === dec)
+            if (installed === jul && replacement === dec)
                 throw new Error(`Cannot downgrade the July SPL to December. ${detail}`);
-        } else {
+            if (repairFirst && (installed !== dec || !splSupports(jul, this.#chip)))
+                throw new Error(`No compatible SPL repair for this NAND. ${detail}`);
+            if (repairFirst && (target !== jul.stock || this.#flag === 4))
+                throw new Error(`Incompatible SPL on ${this.#chip.toString(16).toUpperCase()} requires a July factory SPL upgrade and a valid boot selector. ${detail}`);
+        } else if (INTERRUPTED.includes(bytesToHex(this.#bootHash))) {
             // Only exact, whole physical block prefixes (including all-erased)
             // qualify. The second anchor must be an entire known stock kernel.
-            if (!INTERRUPTED.includes(bytesToHex(this.#bootHash)))
-                throw new Error(`Unknown SPL or partition table. ${detail}`);
             if (target !== jul.stock)
                 throw new Error(`Interrupted SPL. Use stock rescue with the July factory SPL. ${detail}`);
             if (!await this.#matchKernel('mainKernel') && !await this.#matchKernel('recoveryKernel'))
                 throw new Error(`Interrupted SPL without a matching stock kernel. ${detail}`);
             state = 'interrupted';
+        } else {
+            if (request.targets.every(key => PAIRS.some(pair => pair.includes(key))))
+                derivative = derivativeProfile(first, this.#chip);
+            if (!derivative) throw new Error(`Unknown SPL or partition table. ${detail}`);
+            state = `${derivative.date} third-party (preserved)`;
         }
+        if (replacement && !splSupports(replacement, this.#chip))
+            throw new Error(`Replacement SPL does not support this NAND. ${detail}`);
         this.#summary.push(`NAND ${this.#chip.toString(16).padStart(4, '0')} · initial SPL: ${state} · next boot: ${FLAGS[this.#flag]}`);
         if (this.#flag === 4 && !images.ota) throw new Error('Erased boot selector: an explicit OTA repair is required');
         if (this.#flag === 2 && !images.ota) {
@@ -237,7 +262,8 @@ export class Session {
             images.spl = patchSpl(bytes, request.selector).bytes;
             this.#originals.spl = {bytes, sha256: identity};
         }
-        return {identity, target, repairFirst};
+        const after = target && target !== identity ? sha256(images.spl.subarray(0, BLOCK)) : undefined;
+        return {identity, target, after, repairFirst, derivative};
     }
 
     async #retained(key, map) {
@@ -263,7 +289,7 @@ export class Session {
         this.#progress('scan', 'Checking bad blocks and available space.');
         const needs = new Set(request.targets);
         if (otaFlag) needs.add(otaFlag === 2 ? 'recovery' : 'mainos');
-        for (const [root, kernel] of [['recovery', 'recoveryKernel'], ['mainos', 'mainKernel']]) {
+        for (const [root, kernel] of PAIRS) {
             if (needs.has(root) || needs.has(kernel)) {
                 needs.add(root);
                 needs.add(kernel);
@@ -418,10 +444,9 @@ export class Session {
         if ((await this.#boot()).identity !== expected) throw new Error('SPL changed during flashing');
     }
 
-    async #programSpl(target) {
+    async #programSpl(target, after) {
         this.#progress('write', 'Writing the SPL. Keep USB connected.');
         const spl = this.#kit.images.spl.subarray(0, BLOCK);
-        const after = sha256(spl);
         await this.#write('spl', BOOT, spl, this.#bootHash, after);
         if ((await this.#boot()).identity !== target) throw new Error('Independent SPL readback failed');
         this.#bootHash = after;
@@ -430,14 +455,14 @@ export class Session {
     async run() {
         if (this.#started) throw new Error('Flash session already used');
         this.#started = true;
-        const {identity, target, repairFirst} = await this.#identify();
+        const {identity, target, after, repairFirst, derivative} = await this.#identify();
         await this.#preflight();
-        // E5B2 cannot boot December. Only the July stock writer is eligible
-        // until its full readback establishes a new identity for other writes.
-        if (repairFirst) {
-            await this.#verifyBoot(identity);
-            await this.#programSpl(target);
-        }
+        // Recheck the preserved image after backup. Pair writers recheck the
+        // unmasked boot approval and erased tail on NAND before each erase.
+        if (derivative || repairFirst) await this.#verifyBoot(identity);
+        // An incompatible source must be repaired and independently read
+        // back before any pair writer can use the new boot approval.
+        if (repairFirst) await this.#programSpl(target, after);
         const ota = this.#parts.find(part => part.key === 'ota');
         // If the selector is erased it is the only permitted first operation.
         // Otherwise do not switch boot destination before both slots verify.
@@ -455,7 +480,7 @@ export class Session {
         for (const group of this.#maps.keys()) await this.#scan(group);
         const expected = repairFirst ? target : identity;
         await this.#verifyBoot(expected);
-        if (target && target !== expected) await this.#programSpl(target);
+        if (target && target !== expected) await this.#programSpl(target, after);
         this.verified = true;
         this.#report(this.#summary.join('\n'));
         const {afterFlash} = this.#kit.request;

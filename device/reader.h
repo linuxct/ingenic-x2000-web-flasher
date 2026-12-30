@@ -34,18 +34,22 @@ static int scan(const struct chip *chip, u32 index) {
 static enum boot readback_kind(const struct chip *chip) {
     u8 digest[32];
     block_digest(READBACK, digest);
-    return boot_kind(chip, digest);
+    enum boot source = boot_kind(chip, digest);
+    if (source == UNRECOGNIZED && compatible_layout(chip, READBACK)) return DERIVATIVE;
+    return source;
 }
 
 static int reader(const struct chip *chip, u32 request) {
     if (M->command == REBOOT || M->command == POWER_OFF_RESCUE || M->command == MASK_ROM_RESCUE) {
         if (request != M->flag || M->flag == ERASED) return CHANGED;
-        /* A December SPL can be inspected for repair on E5B2, never booted. */
-        if (chip->id == DISC_JULY_ONLY_ID) {
-            int err = read_blocks(chip, 0, 1, READBACK);
+        /* Don't boot a repair-only source on a revision-limited part. */
+        if (chip->spl_mask != (DISC_DEC | DISC_JUL)) {
+            int err = read_blocks(chip, 0, MAIN_START, READBACK);
             if (err) return err;
             if (M->pb) return BOOT_ECC;
-            if (readback_kind(chip) != JULY) return RESCUE_BOOT;
+            enum boot kind = readback_kind(chip);
+            if ((kind != DECEMBER && kind != JULY && kind != DERIVATIVE) ||
+                !erased(READBACK + BLOCK / 4, (MAIN_START - 1) * (BLOCK / 4))) return RESCUE_BOOT;
         }
         return usb_finish(M->command);
     }

@@ -5,9 +5,7 @@
  * ID, spare bytes, ecc_max, C0[4+] width, rejected codes (bitset),
  * READ FROM CACHE address bytes, odd-block column bit 12.
  * Cache widths also match discfw's chips.h (6814410c44c3).
- * The July 2026 SPL adds DS35Q2GBSXX to December's 20 READID entries.
  */
-#define DISC_JULY_ONLY_ID 0xe5b2u
 NAND(0x0b12, 128, 8, 4, 0x8000, 2, 0) /* XT26G02C */
 NAND(0x0bf2, 64, 4, 2, 0x000c, 2, 0) /* XT26G02B */
 NAND(0x2c24, 64, 8, 3, 0x0004, 2, 1) /* XT26G02E */

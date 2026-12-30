@@ -63,26 +63,34 @@ static int boot_identity(const struct chip *chip, u32 block) {
     /* Reject incompatible proposals first, then bind the approved source
      * to physical NAND. Neither the host nor the kernel slot selects a revision. */
     enum boot source = boot_kind(chip, APPROVAL->boot);
+#ifndef PAIR_WRITER
     if (source == UNRECOGNIZED) return LAYOUT;
+#endif
+#if defined(PROBE_stockSpl) || defined(PROBE_customSpl)
 #ifdef PROBE_stockSpl
-    if (!same(APPROVAL->after, jul_stock, 32) &&
-        !(source == DECEMBER && same(APPROVAL->after, dec_stock, 32))) return RESCUE_BOOT;
+    const u8 *dec = dec_stock, *jul = jul_stock;
+#else
+    if (source == REPAIR_ONLY || source == TORN) return RESCUE_BOOT;
+    const u8 *dec = dec_custom, *jul = jul_custom;
+#endif
+    if (!(source == DECEMBER && same(APPROVAL->after, dec, 32)) &&
+        !((chip->spl_mask & DISC_JUL) && same(APPROVAL->after, jul, 32))) return RESCUE_BOOT;
 #else
     if (source == REPAIR_ONLY) return RESCUE_BOOT;
-#ifdef PROBE_customSpl
-    if (source == TORN || (!same(APPROVAL->after, jul_custom, 32) &&
-        !(source == DECEMBER && same(APPROVAL->after, dec_custom, 32)))) return RESCUE_BOOT;
-#endif
 #endif
 
-    /* SPL writes require the entire 2 MiB boot partition, never relocated,
-     * with clean ECC, good markers and an erased tail. */
-    int err = read_blocks(chip, 0, block ? 1 : MAIN_START, READBACK);
+    /* No relocation, no corrected reads. For unknown hashes, even a pair
+     * writer must see the entire erased tail before preserving the SPL. */
+    int full = !block || source == UNRECOGNIZED;
+    int err = read_blocks(chip, 0, full ? MAIN_START : 1, READBACK);
     if (err) return err == RECOVERY_ECC ? BOOT_ECC : err;
     if (M->pb) return BOOT_ECC;
     if (!matches(READBACK, APPROVAL->boot)) return RESCUE_BOOT;
-    if (!block && !erased(READBACK + BLOCK / 4, (MAIN_START - 1) * (BLOCK / 4)))
+    if (full && !erased(READBACK + BLOCK / 4, (MAIN_START - 1) * (BLOCK / 4)))
         return RESCUE_BOOT;
+#ifdef PAIR_WRITER
+    if (source == UNRECOGNIZED) return compatible_layout(chip, READBACK) ? OK : LAYOUT;
+#endif
     if (source != TORN) return OK;
 
     /* For a known whole-page prefix, the host checks a complete known kernel;
@@ -190,6 +198,8 @@ static int writer(const struct chip *chip, u32 index, u32 protection) {
         if (attempt == 3 || (err != ERASE && err != PROGRAM && err != VERIFY && err != RECOVERY_ECC))
             return err;
         err = guard(chip, block);
+        if (err) return err;
+        err = boot_identity(chip, block);
         if (err) return err;
         M->bouncing = keys;
     }

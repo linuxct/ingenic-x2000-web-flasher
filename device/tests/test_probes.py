@@ -39,6 +39,25 @@ def put_boot(board, block):
         board.pages[p] = block[p * PAGE:(p + 1) * PAGE]
 
 
+def crc7(data):
+    value = 0
+    for byte in data:
+        for i in reversed(range(8)):
+            feedback = (value >> 6) ^ (byte >> i)
+            value = ((value << 1) & 0x7f) ^ (9 if feedback & 1 else 0)
+    return value
+
+
+def variant(stock, change=0x2940):
+    # Recompute the ROM checks even for forged signatures and tables.
+    image = bytearray(stock)
+    image[change] ^= 1
+    end = int.from_bytes(image[12:14], 'little')
+    image[9] = crc7(image[0x800:end])
+    image[15] = crc7(image[:15])
+    return bytes(image)
+
+
 def propose(board, index, source, after):
     # Untrusted approvals can name any digest, including a real boot image
     # not present in the model. The probe must still check physical NAND.
@@ -516,6 +535,15 @@ class Probes(unittest.TestCase):
         self.assertEqual(b.changes, [(0xd8, ROOT), (0x10, ROOT)] * 2)
         self.assertEqual(b.features[0xa0], 0x38)
 
+    def test_retry_rechecks_pinned_boot_before_second_erase(self):
+        b = Board('recovery')
+        b.failure = 'erase'
+        b.pages[63] = iter([EMPTY_PAGE, bytes(PAGE)])
+        reply = b.write(64)
+        self.assertEqual((reply.error, reply.erased), (31, 1))
+        self.assertEqual(b.changes, [(0xd8, ROOT)])
+        self.assertEqual(b.features[0xa0], 0x38)
+
     def test_no_retry_after_unknown_io_or_marker_drift(self):
         for field, page, values, error in (('status', ROOT, [0, 0, 1], 2),
                                             ('markers', ROOT, [255, 255, 0, 0], 6),
@@ -526,6 +554,77 @@ class Probes(unittest.TestCase):
             self.assertEqual((reply.error, reply.erased), (error, 1))
             self.assertEqual(b.changes, [(0xd8, ROOT)])
             self.assertEqual(b.features[0xa0], 0x38)
+
+    @unittest.skipUnless(os.environ.get('SPL_STOCK_DEC') and os.environ.get('SPL_STOCK'),
+                         'optional December and July mtd0 images')
+    def test_compatible_code_changes_preserved_only_on_supported_pair_writes(self):
+        for env, chip, probes in (('SPL_STOCK_DEC', 0xc892, ('recovery', 'mainKernel')),
+                                  ('SPL_STOCK', 0xe5b2, ('mainos', 'recoveryKernel'))):
+            image = variant(Path(os.environ[env]).read_bytes()[:BLOCK])
+            self.assertNotIn(digest(image), SOURCES)
+            b = Board(chip=chip)
+            put_boot(b, image)
+            self.assertEqual(b.step(READ, 264, 0).error, 0)
+            self.assertEqual(b.uc.mem_read(READBACK, BLOCK), image)
+            self.assertEqual(b.step(REBOOT, 1).error, 0)
+            for name in probes:
+                with self.subTest(probe=name, chip=chip):
+                    b = Board(name, chip)
+                    put_boot(b, image)
+                    index = SCOPES[name][0] + 1
+                    reply = b.write(index, boot=image)
+                    self.assertEqual((reply.error, reply.erased), (0, 1))
+                    self.assertEqual(b.uc.mem_read(READBACK, BLOCK), TARGET)
+                    self.assertEqual(b''.join(b.pages[p] for p in range(64)), image)
+            if env == 'SPL_STOCK_DEC':
+                for name in ('reader', 'recovery'):
+                    b = Board(name, 0xe5b2)
+                    put_boot(b, image)
+                    reply = b.step(READ, 264, 0) if name == 'reader' else b.write(64, boot=image)
+                    self.assertEqual(reply.error, 7)
+                    self.no_unlock(b)
+
+    @unittest.skipUnless(os.environ.get('SPL_STOCK'), 'optional verified July mtd0')
+    def test_variant_cannot_authorize_spl_or_other_partition_writes(self):
+        stock = Path(os.environ['SPL_STOCK']).read_bytes()[:BLOCK]
+        image = variant(stock)
+        for name, index, args in (
+                ('stockSpl', 264, dict(before=image, data=stock)),
+                ('customSpl', 264, dict(before=image, after=JUL_CUSTOM)),
+                ('ota', 1368, dict(before=selector(1), data=selector(2))),
+                ('mac', 1376, {}), ('userdata', 1384, {})):
+            with self.subTest(probe=name):
+                b = Board(name)
+                put_boot(b, image)
+                self.assertEqual(b.write(index, boot=image, **args).error, 7)
+                self.no_unlock(b)
+
+    @unittest.skipUnless(os.environ.get('SPL_STOCK'), 'optional verified July mtd0')
+    def test_variant_requires_pinned_digest_clean_tail_and_verified_layout(self):
+        stock = Path(os.environ['SPL_STOCK']).read_bytes()[:BLOCK]
+        image = variant(stock)
+        b = Board('recovery')
+        put_boot(b, variant(stock, 0x2941))
+        self.assertEqual(b.write(64, boot=image).error, 31)
+        put_boot(b, image)
+        b.status[MAIN - 1] = 0x10
+        self.assertEqual(b.write(64, boot=image).error, 24)
+        del b.status[MAIN - 1]
+        b.pages[MAIN - 1] = bytes(PAGE)
+        self.assertEqual(b.write(64, boot=image).error, 31)
+        del b.pages[MAIN - 1]
+        for offset in (0x3809, 0x3e50, 0x5800, BLOCK - 1):
+            with self.subTest(offset=offset):
+                forged = variant(image, offset)
+                put_boot(b, forged)
+                self.assertEqual(b.write(64, boot=forged).error, 7)
+        for offset in (12, 15, 0x100, 0x2941):
+            with self.subTest(offset=offset):
+                damaged = bytearray(image)
+                damaged[offset] ^= 1
+                put_boot(b, damaged)
+                self.assertEqual(b.write(64, boot=damaged).error, 7)
+        self.no_unlock(b)
 
     @unittest.skipUnless(all(os.environ.get(k) for k in ('SPL_STOCK_DEC', 'SPL_STOCK', 'SPL_SELECTOR')),
                          'optional December and July mtd0 images and SDCR selector')
