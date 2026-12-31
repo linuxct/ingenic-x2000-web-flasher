@@ -14,18 +14,18 @@
 /* A0h full-array protection, not an unlock mask. Some devices have BP3/TB
  * where others have reserved bits or INV/CMP. Never set BRWD or SP. */
 static u32 full_lock(u32 id) {
-    switch (id) {
-    case 0x0b12: case 0xa1e5: case 0xba72: case 0xc952: /* XTX C, FM, ZD, HYF */
-    case 0xc222: case 0xc226: case 0xc2a6:              /* MX35L/UF2GE4 */
-    case 0xc832: case 0xc852: case 0xc892:              /* GD5F2GQ5/M7 */
-    case 0xc8b2: case 0xc8d2:                           /* GD5F2GQ4UC/UB */
-    case 0xe522: case 0xe572: case 0xe5b2: case 0xe5f2: /* DS35X2GA/GBS/GB */
-        return 0x38;  /* BP2..0 */
-    case 0x2c24: case 0xcd72:                           /* XT26G02E, F35SQA002G */
-        return 0x7c;  /* BP3..0 and TB */
-    default:
-        return 0;     /* require a cold start */
-    }
+    /* Keep the positive allowlist in halfwords instead of a branch tree. */
+    static const u16 bp[] = {
+        0x0b12, 0xa1e5, 0xba72, 0xc952, /* XTX C, FM, ZD, HYF */
+        0xc222, 0xc226, 0xc2a6,         /* MX35L/UF2GE4 */
+        0xc832, 0xc852, 0xc892,         /* GD5F2GQ5/M7 */
+        0xc8b2, 0xc8d2,                 /* GD5F2GQ4UC/UB */
+        0xe522, 0xe572, 0xe5b2, 0xe5f2, /* DS35X2GA/GBS/GB */
+    };
+    for (unsigned i = 0; i < sizeof bp / sizeof *bp; ++i)
+        if (id == bp[i]) return 0x38; /* BP2..0 */
+    if (id == 0x2c24 || id == 0xcd72) return 0x7c; /* XT26G02E, F35SQA002G: BP3..0 and TB */
+    return 0; /* require a cold start */
 }
 
 /* GD5F2GM7UE §11.2: FiiO Linux sets BPL with the array unlocked. FFh

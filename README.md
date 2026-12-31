@@ -32,11 +32,12 @@ A MainOS-only install checks the installed SPL but **never writes it**. The flas
 | FiiO SPL build | Stock | SDCR patched | Compatible DISC NAND |
 | --- | --- | --- | --- |
 | 2025-12-19 | `55653576e5fc` | `89b8c943b1ea` | 20 of 21, excluding `E5B2` |
+| 2026-03-27 | `a877bdb11f73` | `589b30c4401b` | All 21, including `E5B2` |
 | 2026-07-24 | `3a3c248bacb6` | `eaff1050385e` | All 21, including `E5B2` |
 
-You can patch or unpatch the same revision, or upgrade December to July. **July to December is blocked**, even when restoring a backup. A requested factory SPL restore uses July stock. An unknown image isn't evidence of an interrupted write.
+Patching keeps the installed revision. You can restore its matching original or upgrade to a newer build. **Downgrades are blocked**, even between March and July. Stock rescue uses only the July factory SPL. An unknown image isn't evidence of an interrupted write.
 
-**Third-party SPLs:** A MainOS or Recovery install can leave a modified December or July SPL in place. The ROM checksums, build signature, boot header, NAND table, partition layout and erased tail must still match the supported family. This checks compatibility, not the behavior of third-party code. It never authorizes replacing or patching an unknown SPL, or writing the selector, calibration or userdata through this exception.
+**Third-party SPLs:** A MainOS or Recovery install can leave a modified SPL based on any of the three builds in place. The ROM checksums, build signature, boot header, NAND table, partition layout and erased tail must still match the supported family. This checks compatibility, not the behavior of third-party code. It never authorizes replacing or patching an unknown SPL, or writing the selector, calibration or userdata through this exception.
 
 To apply the SDCR shortcut in the browser, pass an original SPL and the [SDCR release](https://github.com/linuxct/snowsky-disc-custom-recovery/releases/latest) `custom-spl-patch.bin` as separate files:
 
@@ -47,7 +48,9 @@ const job = createFlasher({images: {spl}});
 
 The 204-byte selector is shared. The host updates the CRCs for that exact build and verifies the whole result. Never flash the patch as an image.
 
-Thanks to [@cozycircuit-design](https://github.com/cozycircuit-design) for the July backup in [issue #1](https://github.com/linuxct/ingenic-x2000-web-flasher/issues/1). Seeing the same unknown SPL error? Please [open an issue](https://github.com/linuxct/ingenic-x2000-web-flasher/issues/new) with the error and, if you can share it, **only the original bootloader backup** from `backup/SPL/` and its `.sha256.txt`. Never upload userdata, calibration data or a full NAND dump.
+Thanks to [@puckipedia](https://github.com/puckipedia) for the [March SPL](https://github.com/linuxct/snowsky-disc-custom-recovery/issues/9) and [@cozycircuit-design](https://github.com/cozycircuit-design) for the [July SPL](https://github.com/linuxct/ingenic-x2000-web-flasher/issues/1).
+
+Seeing the same unknown SPL error? Please [open an issue](https://github.com/linuxct/ingenic-x2000-web-flasher/issues/new) with the error and, if you can share it, **only the original bootloader backup** from `backup/SPL/` and its `.sha256.txt`. Never upload userdata, calibration data or a full NAND dump.
 
 ## Add it to a site
 

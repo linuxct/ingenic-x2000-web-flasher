@@ -1,30 +1,21 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Match physical block zero including FiiO's complete partition table. */
-#include "sha256.h"
+#include "boot-layout.h"
 #include "interrupted.h"
-
-static void block_digest(const u32 *data, u8 digest[32]) {
-    struct sha256 ctx;
-    sha256_init(&ctx);
-    sha256_update(&ctx, data, BLOCK);
-    sha256_final(&ctx, digest);
-}
 
 #if defined(PROBE_mainos) || defined(PROBE_mainKernel) || defined(PROBE_recovery) || defined(PROBE_recoveryKernel)
 #define PAIR_WRITER
 #endif
-#if defined(PROBE_reader) || defined(PAIR_WRITER)
-#include "boot-layout.h"
-#endif
 
-enum boot { UNRECOGNIZED, TORN, REPAIR_ONLY, DECEMBER, JULY, DERIVATIVE };
+enum boot { UNRECOGNIZED, TORN, REPAIR_ONLY, DECEMBER, MARCH, JULY, DERIVATIVE };
+_Static_assert(DISC_DEC == 1 && DISC_MAR == 2 && DISC_JUL == 4 &&
+               sizeof exact / sizeof *exact == JULY - DECEMBER + 1, "chronological SPL pairs");
 
 static enum boot boot_kind(const struct chip *chip, const u8 *digest) {
-    if (same(digest, jul_stock, 32) || same(digest, jul_custom, 32))
-        return chip->spl_mask & DISC_JUL ? JULY : UNRECOGNIZED;
-    if (same(digest, dec_stock, 32) || same(digest, dec_custom, 32)) {
-        if (chip->spl_mask & DISC_DEC) return DECEMBER;
-        return chip->spl_mask & DISC_JUL ? REPAIR_ONLY : UNRECOGNIZED;
+    for (unsigned i = 0; i < sizeof exact / sizeof *exact; ++i) {
+        if (!same(digest, exact[i][0], 32) && !same(digest, exact[i][1], 32)) continue;
+        if (chip->spl_mask & (1u << i)) return DECEMBER + i;
+        return !i && (chip->spl_mask & DISC_JUL) ? REPAIR_ONLY : UNRECOGNIZED;
     }
     if (!(chip->spl_mask & DISC_JUL)) return UNRECOGNIZED;
     for (unsigned i = 0; i < sizeof interrupted / sizeof *interrupted; ++i)

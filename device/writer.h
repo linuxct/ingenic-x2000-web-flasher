@@ -40,7 +40,7 @@ _Static_assert(sizeof(struct approval) == 144, "rescue approval layout");
 
 static int matches(const u32 *data, const u8 *expected) {
     u8 digest[32];
-    block_digest(data, digest);
+    boot_digest(data, BLOCK, digest);
     return same(digest, expected, sizeof digest);
 }
 
@@ -68,13 +68,21 @@ static int boot_identity(const struct chip *chip, u32 block) {
 #endif
 #if defined(PROBE_stockSpl) || defined(PROBE_customSpl)
 #ifdef PROBE_stockSpl
-    const u8 *dec = dec_stock, *jul = jul_stock;
+    const unsigned custom = 0;
+    /* Neither interrupted writes nor incompatible December on E5B2
+     * authorize anything except the reviewed July stock repair. */
+    enum boot target = source == REPAIR_ONLY || source == TORN ? JULY : source;
 #else
     if (source == REPAIR_ONLY || source == TORN) return RESCUE_BOOT;
-    const u8 *dec = dec_custom, *jul = jul_custom;
+    const unsigned custom = 1;
+    enum boot target = source;
 #endif
-    if (!(source == DECEMBER && same(APPROVAL->after, dec, 32)) &&
-        !((chip->spl_mask & DISC_JUL) && same(APPROVAL->after, jul, 32))) return RESCUE_BOOT;
+    /* Match only the current revision or a newer, supported one. */
+    for (; target <= JULY; ++target) {
+        unsigned i = target - DECEMBER;
+        if ((chip->spl_mask & (1u << i)) && same(APPROVAL->after, exact[i][custom], 32)) break;
+    }
+    if (target > JULY) return RESCUE_BOOT;
 #else
     if (source == REPAIR_ONLY) return RESCUE_BOOT;
 #endif

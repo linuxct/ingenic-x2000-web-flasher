@@ -193,13 +193,15 @@ static int inspect(void) {
 #endif
     int err = read_blocks(chip, OTA_BLOCK, 1, SNAPSHOT);
     if (err) return err;
-    if (exact_record(SNAPSHOT, MAIN)) M->flag = MAIN;
-    else if (exact_record(SNAPSHOT, BACKUP)) M->flag = BACKUP;
-    else if (exact_record(SNAPSHOT, RECOVERY)) M->flag = RECOVERY;
 #if defined(PROBE_reader) || defined(PROBE_ota)
-    else if (exact_record(SNAPSHOT, ERASED)) M->flag = ERASED;
+    const unsigned last = ERASED;
+#else
+    const unsigned last = BACKUP;
 #endif
-    else return RECORD;
+    unsigned flag = MAIN;
+    while (!exact_record(SNAPSHOT, flag))
+        if (++flag > last) return RECORD;
+    M->flag = flag;
     if (M->pb) {
         err = read_blocks(chip, OTA_BLOCK, 1, SNAPSHOT);
         if (err) return err;
@@ -224,8 +226,9 @@ void probe(void) {
     M->error = BAD_REQUEST;
     sample();
 #ifdef PROBE_reader
-    if (M->command == READ || M->command == SCAN || M->command == REBOOT ||
-        M->command == MASK_ROM_RESCUE || M->command == POWER_OFF_RESCUE)
+    u32 command = M->command;
+    if (command == READ || command == SCAN || command == REBOOT ||
+        command == MASK_ROM_RESCUE || command == POWER_OFF_RESCUE)
 #else
     /* A fresh mailbox alone cannot re-arm a consumed SRAM approval, even
      * on NAND failure. Keep the nonce and request fields for the ROM echo. */

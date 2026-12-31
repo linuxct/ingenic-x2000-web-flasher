@@ -6,7 +6,7 @@ import {readFileSync} from 'node:fs';
 import {createFlasher, createStockRescue, createRecoveryInstall, imageFromFile, splInfo} from '../dist/index.mjs';
 import {validateImage, crc32} from '../src/image.mjs';
 import {plan, recoveryPlan} from '../src/plan.mjs';
-import {DEC, JUL} from '../src/disc.mjs';
+import {DEC, MAR, JUL} from '../src/disc.mjs';
 import {filesystem} from './filesystem.mjs';
 
 const hex = data => createHash('sha256').update(data).digest('hex');
@@ -37,7 +37,7 @@ test('only SPL accepts a selector and a missing patch cannot silently install st
     assert.equal(splInfo(hex(main)), undefined);
 });
 
-for (const [profile, path] of [[DEC, process.env.SPL_STOCK_DEC], [JUL, process.env.SPL_STOCK]]) {
+for (const [profile, path] of [[DEC, process.env.SPL_STOCK_DEC], [MAR, process.env.SPL_STOCK_MAR], [JUL, process.env.SPL_STOCK]]) {
     test(`generic plans accept stock or custom ${profile.date} as a pinned whole SPL`, () => {
         for (const sha256 of [profile.stock, profile.custom]) {
             const spl = {url: '/boot.bin', size: 2 << 20, sha256};
@@ -56,6 +56,8 @@ for (const [profile, path] of [[DEC, process.env.SPL_STOCK_DEC], [JUL, process.e
             const spl = await imageFromFile('spl', stock, {selector});
             assert.equal(original.sha256, profile.stock);
             assert.equal(spl.sha256, profile.custom);
+            assert.equal(spl.file.name, `sdcr-${profile.date}.bin`);
+            await createFlasher({images: {spl: original}}).verifyFiles();
             assert.equal(hex(new Uint8Array(await stock.arrayBuffer())), profile.stock);
             assert.equal((await imageFromFile('spl', spl.file)).sha256, profile.custom);
             await createFlasher({images: {spl}}).verifyFiles();
@@ -214,9 +216,10 @@ test('rejects mixed releases, never implicitly upgrades partial stock rescue to 
     assert.equal(partial.files.mainos, undefined);
     assert.equal(partial.files.mainKernel.sha256, images.mainKernel.sha256);
     assert.throws(() => plan({images}, profiles), /stock rescue profile/);
-    for (const sha256 of [DEC.stock, DEC.custom, JUL.custom]) {
+    for (const sha256 of [DEC.stock, DEC.custom, MAR.stock, MAR.custom, JUL.custom]) {
         const other = {...images, spl: {...images.spl, sha256}};
-        assert.throws(() => plan({images: other, includeMainOS: false}, [other]), /stock rescue profile/);
+        for (const includeSPL of [false, true])
+            assert.throws(() => plan({images: other, includeMainOS: false, includeSPL}, [other]), /stock rescue profile/);
     }
     assert.throws(() => plan({images: {...images, ota: manifest()}, includeMainOS: false}, profiles), /Unexpected/);
     images.recovery.sha256 = '1'.repeat(64);

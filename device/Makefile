@@ -49,6 +49,8 @@ build/disc-sfc.c: build/sfc.c FORCE
 $(PROBES): boot-block.h boot-matrix.h boot-layout.h interrupted.h build/sha256.h build/sha256.c
 $(WRITERS): writer.h
 build/reader.bin: reader.h disc-power.h
+# Keep the reader and its complete block-zero SHA tables inside the ROM window.
+build/reader.bin: FLAGS += -flto
 build/reader.bin: INLINE_SFC := build/disc-sfc.c
 $(PROBES): build/%.bin: start.S probe.c nand_profiles.h ram.ld Makefile build/nand.h build/disc-sfc.c
 	$(CROSS)gcc $(FLAGS) -Tram.ld -DPROBE_$* $(filter-out $(INLINE_SFC),$(filter %.S %.c,$^)) -o build/$*.elf

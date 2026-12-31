@@ -33,27 +33,28 @@ static int scan(const struct chip *chip, u32 index) {
 
 static enum boot readback_kind(const struct chip *chip) {
     u8 digest[32];
-    block_digest(READBACK, digest);
+    boot_digest(READBACK, BLOCK, digest);
     enum boot source = boot_kind(chip, digest);
     if (source == UNRECOGNIZED && compatible_layout(chip, READBACK)) return DERIVATIVE;
     return source;
 }
 
 static int reader(const struct chip *chip, u32 request) {
-    if (M->command == REBOOT || M->command == POWER_OFF_RESCUE || M->command == MASK_ROM_RESCUE) {
+    u32 command = M->command;
+    if (command == REBOOT || command == POWER_OFF_RESCUE || command == MASK_ROM_RESCUE) {
         if (request != M->flag || M->flag == ERASED) return CHANGED;
         /* Don't boot a repair-only source on a revision-limited part. */
-        if (chip->spl_mask != (DISC_DEC | DISC_JUL)) {
+        if (chip->spl_mask != (DISC_DEC | DISC_MAR | DISC_JUL)) {
             int err = read_blocks(chip, 0, MAIN_START, READBACK);
             if (err) return err;
             if (M->pb) return BOOT_ECC;
             enum boot kind = readback_kind(chip);
-            if ((kind != DECEMBER && kind != JULY && kind != DERIVATIVE) ||
+            if (kind < DECEMBER ||
                 !erased(READBACK + BLOCK / 4, (MAIN_START - 1) * (BLOCK / 4))) return RESCUE_BOOT;
         }
-        return usb_finish(M->command);
+        return usb_finish(command);
     }
-    if (M->command == SCAN) return scan(chip, request);
+    if (command == SCAN) return scan(chip, request);
     /* Bits 16..23 omit slots, except in the two full physical boot batches. */
     u32 index = request & 0xffff, omit = request >> 16;
     if (index % READ_BATCH || index >= END_INDEX || omit >= 255) return BAD_REQUEST;

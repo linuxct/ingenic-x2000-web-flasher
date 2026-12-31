@@ -21,8 +21,7 @@ function crc7(data) {
 export function derivativeProfile(first, chip) {
     if (first.length !== BLOCK) return;
     const end = first[12] | first[13] << 8;
-    const profile = SPL_PROFILES.find(p => p.end === end);
-    if (!profile || !splSupports(profile, chip) || first[15] !== crc7(first.subarray(0, 15)) ||
+    if (!SPL_PROFILES.some(p => p.end === end) || first[15] !== crc7(first.subarray(0, 15)) ||
         first[14] !== crc7(first.subarray(0x100, 0x200)) || first[9] !== crc7(first.subarray(0x800, end))) return;
     // Mask only the code and header CRCs. Pin the complete first page,
     // build signature, raw NAND descriptors and all remaining layout bytes.
@@ -30,7 +29,8 @@ export function derivativeProfile(first, chip) {
     const hash = sha256.create().update(first.subarray(0, 9)).update(zero)
         .update(first.subarray(10, 15)).update(zero).update(first.subarray(16, 0x800))
         .update(first.subarray(0x3809, 0x3834)).update(first.subarray(0x3e50));
-    if (bytesToHex(hash.digest()) === SPL_LAYOUT[profile.date]) return profile;
+    const layout = bytesToHex(hash.digest());
+    return SPL_PROFILES.find(p => SPL_LAYOUT[p.date] === layout && splSupports(p, chip));
 }
 
 // Only the fully authenticated factory layout has these offsets. Preserve

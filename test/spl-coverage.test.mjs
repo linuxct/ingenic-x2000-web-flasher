@@ -3,11 +3,10 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import test from 'node:test';
-import {NAND_MATRIX} from '../src/boot-matrix.mjs';
-import {DEC, JUL} from '../src/disc.mjs';
+import {DEC, MAR, JUL, NAND_IDS, splSupports} from '../src/disc.mjs';
 
 // A kernel registration is not a promise that this bootloader can read the chip.
-for (const [family, capture, bit] of [[DEC, process.env.SPL_STOCK_DEC, 1], [JUL, process.env.SPL_STOCK, 2]]) {
+for (const [family, capture] of [[DEC, process.env.SPL_STOCK_DEC], [MAR, process.env.SPL_STOCK_MAR], [JUL, process.env.SPL_STOCK]]) {
     test(`SPL ${family.date}: only permit NAND IDs and cache widths in the actual factory table`,
         {skip: !capture}, async () => {
             const boot = await readFile(capture);
@@ -28,7 +27,7 @@ for (const [family, capture, bit] of [[DEC, process.env.SPL_STOCK_DEC, 1], [JUL,
                 const [id, , , , , address] = fields.split(',').map(Number);
                 if (widths.get(id) === address) supported.add(id);
             }
-            const allowed = Object.keys(NAND_MATRIX).map(Number).filter(id => NAND_MATRIX[id] & bit);
+            const allowed = NAND_IDS.filter(id => splSupports(family, id));
             assert.deepEqual(new Set(allowed), supported);
         });
 }

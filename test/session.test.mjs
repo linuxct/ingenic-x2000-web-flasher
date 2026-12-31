@@ -6,7 +6,7 @@ import {openAsBlob, readFileSync} from 'node:fs';
 import {mkdir, mkdtemp, open, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {DEC, JUL, SPL_PROFILES} from '../src/disc.mjs';
+import {DEC, MAR, JUL, SPL_PROFILES} from '../src/disc.mjs';
 import {patchSpl} from '../src/selector.mjs';
 import {crc32, validateImage} from '../src/image.mjs';
 import {Session, positions} from '../src/session.mjs';
@@ -127,7 +127,7 @@ class Model {
     }
 }
 
-// No firmware in public CI. The private kit substitutes only the two pairs
+// No firmware in public CI. The private kit substitutes only the three pairs
 // of complete identities; interrupted states always use the reviewed table.
 function modelSpl({date, bit}, value) {
     const stock = new Uint8Array(16 * BLOCK).fill(255);
@@ -136,7 +136,9 @@ function modelSpl({date, bit}, value) {
     custom[0x2940] ^= 1;
     return {stock, custom, profile: {date, bit, stock: hex(stock), custom: hex(custom)}};
 }
-const dec = modelSpl(DEC, 1), jul = modelSpl(JUL, 2);
+const dec = modelSpl(DEC, 1), mar = modelSpl(MAR, 2), jul = modelSpl(JUL, 3);
+const models = [dec, mar, jul];
+const captures = [[DEC, process.env.SPL_STOCK_DEC], [MAR, process.env.SPL_STOCK_MAR], [JUL, process.env.SPL_STOCK]];
 
 function setup(targets, extra = {}) {
     const device = new Model();
@@ -156,7 +158,7 @@ function setup(targets, extra = {}) {
     if (images.mac) files.mac.currentSha256 = hex(record(4));
     const request = {targets, files, afterFlash: 'reboot', pins: {}};
     const programs = Object.fromEntries(['ddr', 'reader', ...targets].map(k => [k, k]));
-    const kit = {request, programs, images, splProfiles: [dec.profile, jul.profile],
+    const kit = {request, programs, images, splProfiles: models.map(v => v.profile),
         otaFlag: images.ota && validateImage('ota', images.ota), minimumPebs: images.userdata && validateUbi(images.userdata)};
     device.blocks.set(BOOT, custom.slice(0, BLOCK));
     device.setFlag(1);
@@ -237,7 +239,7 @@ for (const fault of ['full', 'recovery.mtd', 'manifest.json']) test(`backup fail
     assert.equal(device.action, undefined);
 });
 
-function recoverySetup(save, selector, path = process.env.SPL_STOCK) {
+function recoverySetup(save, selector, path) {
     const targets = ['recovery', 'recoveryKernel'];
     if (selector) targets.push('spl');
     const {device, kit} = setup(targets);
@@ -308,7 +310,7 @@ function thirdParty(path) {
 }
 
 const full = ['recovery', 'recoveryKernel', 'mainos', 'mainKernel', 'spl'];
-for (const [profile, path] of [[DEC, process.env.SPL_STOCK_DEC], [JUL, process.env.SPL_STOCK]]) {
+for (const [profile, path] of captures) {
     const stock = {skip: !path};
     test(`third-party ${profile.date} survives generic and stock pair installs`, stock, async () => {
         const boot = thirdParty(path);
@@ -316,13 +318,13 @@ for (const [profile, path] of [[DEC, process.env.SPL_STOCK_DEC], [JUL, process.e
             const {device, kit, session, reports} = setup(rescue ? full.slice(0, 4) : ['mainos']);
             kit.splProfiles = SPL_PROFILES;
             kit.request.rescue = rescue;
-            device.chip = profile === JUL ? 0xe5b2 : 0xc892;
+            device.chip = profile === DEC ? 0xc892 : 0xe5b2;
             device.blocks.set(BOOT, boot);
             device.blocks.set(280, kernel(3));
             await session.run();
             assert.deepEqual(device.writes, rescue ? [64, 0, 344, 280] : [344]);
             assert.equal(hex(device.blocks.get(BOOT)), hex(boot));
-            assert.match(reports.at(-1), /third-party \(preserved\)/);
+            assert.ok(reports.at(-1).includes(`${profile.date} third-party (preserved)`));
             assert.equal(device.reads.at(-1), BOOT + 15);
         }
     });
@@ -400,7 +402,7 @@ for (const [profile, path] of [[DEC, process.env.SPL_STOCK_DEC], [JUL, process.e
             assert.deepEqual(device.writes, []);
             backup = parts;
         }, readFileSync(process.env.SPL_SELECTOR), path);
-        if (profile === JUL) device.chip = 0xe5b2;
+        if (profile !== DEC) device.chip = 0xe5b2;
         await session.run();
         assert.equal(hex(backup.spl.bytes), profile.stock);
         assert.equal(backup.spl.sha256, profile.stock);
@@ -416,6 +418,34 @@ for (const [profile, path] of [[DEC, process.env.SPL_STOCK_DEC], [JUL, process.e
         const second = new Session(device, kit, () => {}, () => {}, () => assert.fail('No stock files remain'));
         assert.equal((await second.run()).writtenBlocks, 0);
         assert.deepEqual(device.writes, [65, 0, BOOT]);
+
+        const restore = setup(['spl'], {spl: backup.spl.bytes});
+        restore.kit.splProfiles = SPL_PROFILES;
+        restore.device.chip = device.chip;
+        restore.device.blocks.set(BOOT, device.blocks.get(BOOT));
+        await restore.session.run();
+        assert.deepEqual(restore.device.writes, [BOOT]);
+        assert.deepEqual(restore.device.blocks.get(BOOT), backup.spl.bytes.subarray(0, BLOCK));
+    });
+
+    test(`${profile.date} corrupted patch or stock bytes cannot authorize any write`, fixtures, async () => {
+        const selector = readFileSync(process.env.SPL_SELECTOR);
+        const stock = readFileSync(path);
+        stock[0x100] ^= 1;
+        assert.throws(() => patchSpl(stock, selector), /factory/);
+        selector[37] ^= 1;
+        const {device, session} = recoverySetup(() => assert.fail('No backup expected'), selector, path);
+        await assert.rejects(session.run(), /custom SPL/);
+        assert.deepEqual(device.writes, []);
+    });
+
+    test(`${profile.date} bad independent Recovery readback forbids a custom SPL write or reboot`, fixtures, async () => {
+        const {device, session} = recoverySetup(parts => assert.equal(parts.spl.sha256, profile.stock),
+            readFileSync(process.env.SPL_SELECTOR), path);
+        device.onRead = index => {if (index === 0 && device.writes.includes(0)) device.blocks.get(0)[7] ^= 1;};
+        await assert.rejects(session.run(), /independent/);
+        assert.deepEqual(device.writes, [65, 0]);
+        assert.equal(device.action, undefined);
     });
 
     test(`${profile.date} stock and custom torn prefixes can recover to July stock`,
@@ -439,7 +469,7 @@ for (const [profile, path] of [[DEC, process.env.SPL_STOCK_DEC], [JUL, process.e
         });
 }
 
-test('a December derivative on a July-only NAND is neither compatible nor repairable',
+test('a December derivative on E5B2 is neither compatible nor repairable',
     {skip: !(process.env.SPL_STOCK_DEC && process.env.SPL_STOCK)}, async () => {
         const target = new Uint8Array(readFileSync(process.env.SPL_STOCK));
         for (const includeSPL of [false, true]) {
@@ -503,28 +533,6 @@ test('factory keep-SPL cannot rescue a torn prefix, even with a matching stock k
     device.blocks.set(0, kit.images.recoveryKernel);
     await assert.rejects(session.run(), /Interrupted SPL/);
     assert.deepEqual(device.writes, []);
-});
-
-const hardwareInputs = {skip: !(process.env.SPL_SELECTOR && process.env.SPL_STOCK)};
-
-test('corrupted patch or stock bytes cannot authorize any write', hardwareInputs, async () => {
-    const selector = readFileSync(process.env.SPL_SELECTOR);
-    const stock = new Uint8Array(readFileSync(process.env.SPL_STOCK));
-    stock[0x100] ^= 1;
-    assert.throws(() => patchSpl(stock, selector), /factory/);
-    selector[37] ^= 1;
-    const {device, session} = recoverySetup(() => assert.fail('No backup expected'), selector);
-    await assert.rejects(session.run(), /custom SPL/);
-    assert.deepEqual(device.writes, []);
-});
-
-test('a bad independent Recovery readback forbids a custom SPL write or reboot', hardwareInputs, async () => {
-    const {device, session} = recoverySetup(parts => assert.equal(parts.spl.sha256, JUL.stock),
-        readFileSync(process.env.SPL_SELECTOR));
-    device.onRead = index => {if (index === 0 && device.writes.includes(0)) device.blocks.get(0)[7] ^= 1;};
-    await assert.rejects(session.run(), /independent/);
-    assert.deepEqual(device.writes, [65, 0]);
-    assert.equal(device.action, undefined);
 });
 
 for (const includeMainOS of [false, true]) test(`SDCR scoped factory rescue: MainOS=${includeMainOS}`, async () => {
@@ -598,10 +606,10 @@ test('a recognized custom SPL can replace stock, never its tail', async () => {
     assert.deepEqual(device.blocks.get(BOOT), custom.slice(0, BLOCK));
 });
 
-for (const version of [dec, jul]) for (const [kind, current] of [['stock', version.stock], ['custom', version.custom]]) {
+for (const version of models) for (const [kind, current] of [['stock', version.stock], ['custom', version.custom]]) {
     test(`MainOS alone keeps ${version.profile.date} ${kind} untouched`, async () => {
         const {device, session} = setup(['mainos']);
-        if (version === jul) device.chip = 0xe5b2;
+        if (version !== dec) device.chip = 0xe5b2;
         device.blocks.set(BOOT, current.subarray(0, BLOCK));
         device.blocks.set(280, kernel(3));
         await session.run();
@@ -609,32 +617,49 @@ for (const version of [dec, jul]) for (const [kind, current] of [['stock', versi
     });
 }
 
-for (const from of ['stock', 'custom']) for (const to of ['stock', 'custom']) {
-    test(`December ${from} upgrades to July ${to} last, never the reverse`, async () => {
-        const upgrade = setup(full, {spl: jul[to]});
-        upgrade.device.blocks.set(BOOT, dec[from].subarray(0, BLOCK));
-        await upgrade.session.run();
-        assert.deepEqual(upgrade.device.writes, [64, 0, 344, 280, BOOT]);
-        assert.deepEqual(upgrade.device.blocks.get(BOOT), jul[to].subarray(0, BLOCK));
-
-        const downgrade = setup([...full, 'ota'], {spl: dec[from]});
-        downgrade.device.setFlag(4);
-        downgrade.device.blocks.set(BOOT, jul[to].subarray(0, BLOCK));
-        await assert.rejects(downgrade.session.run(), /downgrade/);
-        assert.deepEqual(downgrade.device.writes, []);
-    });
+// Versions are listed in independently known release order. Exercise all
+// four stock/custom combinations, including exact no-ops and unpatches.
+async function transitions(versions) {
+    const profiles = versions.map(v => v.profile);
+    for (const [i, source] of versions.entries()) for (const [j, target] of versions.entries()) {
+        for (const from of ['stock', 'custom']) for (const to of ['stock', 'custom']) {
+            const label = `${source.profile.date} ${from} to ${target.profile.date} ${to}`;
+            const {device, session, kit} = setup(i > j ? [...full, 'ota'] : full, {spl: target[to]});
+            kit.splProfiles = profiles;
+            if (i && j) device.chip = 0xe5b2;
+            device.blocks.set(BOOT, source[from].subarray(0, BLOCK));
+            if (i > j) {
+                device.setFlag(4); // even an urgent OTA repair must not start
+                await assert.rejects(session.run(), /downgrade/, label);
+                assert.deepEqual(device.writes, [], label);
+            } else {
+                await session.run();
+                const expected = [64, 0, 344, 280];
+                if (i !== j || from !== to) expected.push(BOOT);
+                assert.deepEqual(device.writes, expected, label);
+                assert.deepEqual(device.blocks.get(BOOT), target[to].subarray(0, BLOCK), label);
+            }
+        }
+    }
 }
 
-test('December custom may be unpatched to the same factory version', async () => {
-    const {device, session} = setup(['spl'], {spl: dec.stock});
-    device.blocks.set(BOOT, dec.custom.subarray(0, BLOCK));
-    await session.run();
-    assert.deepEqual(device.writes, [BOOT]);
-    assert.deepEqual(device.blocks.get(BOOT), dec.stock.subarray(0, BLOCK));
-});
+test('SPL transitions allow same versions and upgrades last, never downgrades', () => transitions(models));
+
+test('captured SPLs and their selectors obey the complete stock/custom transition matrix',
+    {skip: !process.env.SPL_SELECTOR || captures.some(([, path]) => !path)}, async () => {
+        const selector = readFileSync(process.env.SPL_SELECTOR);
+        const versions = captures.map(([profile, path]) => {
+            const stock = new Uint8Array(readFileSync(path));
+            const custom = patchSpl(stock, selector).bytes;
+            assert.equal(hex(stock), profile.stock);
+            assert.equal(hex(custom), profile.custom);
+            return {profile, stock, custom};
+        });
+        await transitions(versions);
+    });
 
 test('E5B2 with December requires July stock first, independently verified before other writes', async () => {
-    for (const spl of [undefined, dec.stock, dec.custom, jul.custom]) {
+    for (const spl of [undefined, dec.stock, dec.custom, mar.stock, mar.custom, jul.custom]) {
         const {device, session} = spl ? setup(full, {spl}) : setup(['mainos', 'mainKernel']);
         device.chip = 0xe5b2;
         device.blocks.set(BOOT, dec.stock.subarray(0, BLOCK));
@@ -758,7 +783,7 @@ test('only a whole stock kernel can anchor an erased SPL', async () => {
 });
 
 test('exact interrupted and unknown identities give distinct live diagnostics before any erase', async () => {
-    for (const spl of [dec.stock, dec.custom, jul.custom, jul.stock]) {
+    for (const spl of [dec.stock, dec.custom, mar.stock, mar.custom, jul.custom, jul.stock]) {
         const {device, session, kit} = setup(full, {spl});
         kit.request.rescue = spl === jul.stock;
         const live = new Uint8Array(16 * BLOCK).fill(255);

@@ -4,7 +4,7 @@ import {sha256} from '@noble/hashes/sha2.js';
 import {bytesToHex} from '@noble/hashes/utils.js';
 import {BASE, ENTRY, READBACK, READ_RESCUE, REBOOT_RESCUE, MASK_ROM_RESCUE, POWER_OFF_RESCUE,
     SCAN_RESCUE, WRITE_RESCUE} from './usb.mjs';
-import {BLOCK, BATCH, BOOT, MAIN, SLOTS, GROUP_END, NAND_IDS, splProfile, splSupports} from './disc.mjs';
+import {BLOCK, BATCH, BOOT, MAIN, SLOTS, GROUP_END, NAND_IDS, DEC, JUL, splProfile, splSupports} from './disc.mjs';
 import {INTERRUPTED} from './interrupted.mjs';
 import {digest, equal, kernelSize, validateImage} from './image.mjs';
 import {ubiBlock} from './ubi.mjs';
@@ -196,7 +196,6 @@ export class Session {
 
     async #identify() {
         const {splProfiles, images, request} = this.#kit;
-        const [dec, jul] = splProfiles;
         this.#progress('identify', 'Identifying the Disc. No NAND writes.');
         await this.#rom.bootstrap(this.#kit.programs.ddr);
         const {first, identity} = await this.#boot(this.#backup && request.targets.includes('spl'));
@@ -221,20 +220,21 @@ export class Session {
                 if (!replacement || target !== request.files.spl?.sha256) throw new Error('Unverified replacement SPL');
             }
         }
+        const julyStock = replacement?.date === JUL.date && target === replacement.stock;
         const repairFirst = installed && !splSupports(installed, this.#chip);
         let state, derivative;
         if (installed) {
             state = `${installed.date} ${identity === installed.stock ? 'factory' : 'custom'}`;
-            if (installed === jul && replacement === dec)
-                throw new Error(`Cannot downgrade the July SPL to December. ${detail}`);
-            if (repairFirst && (installed !== dec || !splSupports(jul, this.#chip)))
+            if (replacement && replacement.date < installed.date)
+                throw new Error(`Cannot downgrade the SPL from ${installed.date} to ${replacement.date}. ${detail}`);
+            if (repairFirst && (installed.date !== DEC.date || !splSupports(JUL, this.#chip)))
                 throw new Error(`No compatible SPL repair for this NAND. ${detail}`);
-            if (repairFirst && (target !== jul.stock || this.#flag === 4))
+            if (repairFirst && (!julyStock || this.#flag === 4))
                 throw new Error(`Incompatible SPL on ${this.#chip.toString(16).toUpperCase()} requires a July factory SPL upgrade and a valid boot selector. ${detail}`);
         } else if (INTERRUPTED.includes(bytesToHex(this.#bootHash))) {
             // Only exact, whole physical block prefixes (including all-erased)
             // qualify. The second anchor must be an entire known stock kernel.
-            if (target !== jul.stock)
+            if (!julyStock)
                 throw new Error(`Interrupted SPL. Use stock rescue with the July factory SPL. ${detail}`);
             if (!await this.#matchKernel('mainKernel') && !await this.#matchKernel('recoveryKernel'))
                 throw new Error(`Interrupted SPL without a matching stock kernel. ${detail}`);
